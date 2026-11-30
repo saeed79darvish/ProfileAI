@@ -32,7 +32,7 @@ const path = require('path');
 const { mapFormFields } = require('./mapFields');
 const { uploadScreenshot } = require('../screenshotUpload');
 
-const { launchBrowser } = require('./browser');
+const { launchBrowser, outcomeUnknownError, formRefusedError, markSubmitClicked } = require('./browser');
 
 // Per-user persistent Chrome profile so cookies / IndexedDB build up
 // across submissions. Greenhouse challenges new sessions much more
@@ -945,6 +945,7 @@ async function submit(ctx) {
           // Fire a possible navigation listener in parallel but don't fail
           // if it never resolves.
           const navP = page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => null);
+          markSubmitClicked(ctx);
           await el.click().catch(async () => {
             // Some versions wrap submit in a non-button element — fall back to JS click.
             await page.evaluate((s) => {
@@ -1037,10 +1038,12 @@ async function submit(ctx) {
       }));
 
       if (!success) {
-        const detail = validationErrors.length
-          ? `Greenhouse rejected the form: ${validationErrors.slice(0, 5).join(' | ')}`
-          : `Greenhouse did not return a confirmation page. URL after submit: ${page.url()}`;
-        throw new Error(detail);
+        // Field errors mean Greenhouse refused the form and nothing was
+        // sent. No errors and no confirmation means we can't tell, and
+        // sending again could apply twice.
+        throw validationErrors.length
+          ? formRefusedError('Greenhouse', validationErrors)
+          : outcomeUnknownError('Greenhouse', page.url());
       }
 
       receipt = {

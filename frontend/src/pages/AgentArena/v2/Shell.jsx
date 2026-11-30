@@ -51,7 +51,7 @@ export default function Shell() {
   const { data: cfg } = useApplyPilotConfig();
   const by = useMemo(() => splitQueue(queue), [queue]);
   const reviewN = by.ready.length + by.question.length;
-  const sentNeeds = by.code.length + by.blocked.length;
+  const sentNeeds = by.code.length + by.blocked.length + by.unknown.length + by.stalled.length;
   const running = cfg?.status === 'running';
   const onReview = location.pathname.startsWith('/applypilot/review');
 

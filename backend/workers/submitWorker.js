@@ -91,6 +91,70 @@ async function recoverStuckSends() {
   }
   return stuck.length;
 }
+
+// An approved row waits this long for its queued job before the sweep
+// queues it again (covers approvals made while the sender was off, a
+// queue that was down, and retries after a failure before the click).
+const REQUEUE_AFTER_MS = 2 * 60 * 1000;
+// Older approvals are not sent on their own: the job may be stale. The
+// user sees them as "Not sent yet" and can press Send it now.
+const REQUEUE_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+
+/**
+ * Queue every approved application that is not being worked on. Extra
+ * jobs for the same row are harmless: the claim below only lets one
+ * through, and the rest see status "submitting" or "submitted" and skip.
+ */
+async function requeueApproved() {
+  const { enqueue } = require('../lib/queue');
+  const now = Date.now();
+  const rows = await ApplyPilotApplication.findAll({
+    where: {
+      status: 'approved',
+      updatedAt: { [Op.lt]: new Date(now - REQUEUE_AFTER_MS), [Op.gt]: new Date(now - REQUEUE_MAX_AGE_MS) },
+    },
+    attributes: ['id'],
+    order: [['updatedAt', 'ASC']],
+    limit: 25,
+  });
+  for (const row of rows) {
+    await enqueue(QUEUES.SUBMIT, { appId: row.id }, { singletonKey: `submit:${row.id}`, retryLimit: 0 });
+  }
+  if (rows.length) console.log(`[submitWorker] queued ${rows.length} approved application(s) waiting to send`);
+  return rows.length;
+}
+
+/**
+ * A failure before the submit click: nothing reached the company, so put
+ * it back in "approved" for the sweep to try again, up to MAX_ATTEMPTS.
+ */
+async function markRetryOrFail(app, err) {
+  if ((app.submitAttempts || 0) < MAX_ATTEMPTS) {
+    app.status = 'approved';
+    app.submissionError = `Trying again: ${String(err?.message || err).slice(0, 300)}`;
+    if (Array.isArray(err?.screenshots) && err.screenshots.length) {
+      const existing = Array.isArray(app.submissionScreenshotUrls) ? app.submissionScreenshotUrls : [];
+      app.submissionScreenshotUrls = [...existing, ...err.screenshots];
+    }
+    await app.save();
+    console.warn(`[submitWorker] appId=${app.id} will retry (attempt ${app.submitAttempts}/${MAX_ATTEMPTS}): ${err?.message}`);
+    return;
+  }
+  await markFailure(app, err);
+  try {
+    await createNotification(
+      app.userId,
+      'agent_update',
+      `Couldn't send: ${app.company || 'employer'}`,
+      `We tried ${MAX_ATTEMPTS} times to send your application for ${app.role || 'the position'} at ${app.company || 'the company'} and it didn't go through. Nothing was sent. You can try again from ApplyPilot, Sent.`,
+      { applicationId: app.id, updateType: 'failed' },
+    );
+  } catch (_) { /* best effort */ }
+}
+
+// Tracks the send in progress so a shutdown can wait for it.
+let activeSend = null;
+let stopping = false;
 const {
   getDecryptedCredential,
   getDecryptedCredentialById,
@@ -145,7 +209,8 @@ async function loadApplicationContext(appId) {
   const [user, profile, memory, pilotConfig] = await Promise.all([
     User.findByPk(app.userId, { attributes: ['id', 'firstName', 'lastName', 'email'] }),
     Profile.findOne({ where: { userId: app.userId } }),
-    ApplyPilotTrainingMemory.findAll({ where: { userId: app.userId } }),
+    // Newest first: the AI prompt only takes the first 20.
+    ApplyPilotTrainingMemory.findAll({ where: { userId: app.userId }, order: [['updatedAt', 'DESC']] }),
     ApplyPilotConfig.findOne({ where: { userId: app.userId } }),
   ]);
 
@@ -172,14 +237,15 @@ async function loadApplicationContext(appId) {
 async function markFailure(app, err, { needsHuman = false } = {}) {
   app.status = needsHuman ? 'needs_attention' : 'failed';
   app.submissionError = String(err?.message || err).slice(0, 2000);
-  if (err?.blockers) {
-    app.submissionReceipt = {
-      ok: false,
-      needsHuman: true,
-      blockers: err.blockers,
-      at: new Date().toISOString(),
-    };
-  }
+  // Always replace the receipt so questions from an earlier attempt don't
+  // come back after they were answered.
+  app.submissionReceipt = {
+    ok: false,
+    needsHuman,
+    blockers: Array.isArray(err?.blockers) ? err.blockers : [],
+    formRefused: !!err?.formRefused,
+    at: new Date().toISOString(),
+  };
   // If the adapter attached screenshots to the error (Puppeteer path),
   // persist them so the Review tab can show what the page looked like
   // when submission blew up / paused.
@@ -190,7 +256,7 @@ async function markFailure(app, err, { needsHuman = false } = {}) {
   await app.save();
 }
 
-async function handleJob(job) {
+async function runJob(job) {
   const appId = job.data?.appId;
   if (!appId) {
     console.warn('[submitWorker] job with no appId — ignoring');
@@ -290,14 +356,12 @@ async function handleJob(job) {
   // Some providers generally require an authenticated session or
   // account credentials before auto-submit can proceed.
   if (provider && CREDENTIAL_REQUIRED_PROVIDERS.has(provider) && !credential) {
+    const site = provider.charAt(0).toUpperCase() + provider.slice(1);
     await markFailure(app, {
-      message: `Missing ${provider} credentials. Add credentials in ApplyPilot settings and retry.`,
-      needsHuman: true,
-      blockers: [{
-        field: { label: `${provider} credentials`, rawName: 'credentials' },
-        reason: 'missing_credentials',
-      }],
+      message: `ApplyPilot can't send applications on ${site} sites yet. Nothing was sent.`,
     }, { needsHuman: true });
+    app.submissionReceipt = { ok: false, unsupportedSite: true, provider, at: new Date().toISOString() };
+    await app.save();
     return;
   }
 
@@ -315,12 +379,13 @@ async function handleJob(job) {
     }
   } catch (err) {
     console.error('[submitWorker] resume render failed:', err.message);
-    await markFailure(app, err);
-    if ((app.submitAttempts || 0) >= MAX_ATTEMPTS) return;
-    throw err; // let pg-boss retry
+    await markRetryOrFail(app, err);
+    return;
   }
 
-  // Fire the adapter.
+  // Fire the adapter. Adapters set progress.submitClicked right before
+  // the submit click; after that point a failure is never retried.
+  const progress = { submitClicked: false };
   try {
     // One-shot verification code (e.g. Greenhouse's 8-char email gate).
     // Stashed by the resolve route. Pass it to the adapter and clear it
@@ -335,6 +400,7 @@ async function handleJob(job) {
     }
 
     const receipt = await withSendTimeout(adapter.submit({
+      progress,
       app,
       applyUrl,
       profile,
@@ -425,8 +491,12 @@ async function handleJob(job) {
       console.error(`[submitWorker] appId=${appId} send took over ${SEND_TIMEOUT_MS / 1000}s; closing Chrome`);
       await closeAllBrowsers().catch(() => {});
       await app.reload().catch(() => {});
-      await markOutcomeUnknown(app, 'timed_out');
-      return; // never retry: it may have been submitted
+      if (progress.submitClicked) {
+        await markOutcomeUnknown(app, 'timed_out');
+      } else {
+        await markRetryOrFail(app, new Error('The page took too long to load.'));
+      }
+      return;
     }
     console.warn(`[submitWorker] submit failed appId=${appId}:`, err.message);
     const credentialFailure = isCredentialError(err);
@@ -434,17 +504,16 @@ async function handleJob(job) {
       await markCredentialStatus({ userId: app.userId, provider, ok: false, error: err.message });
     }
 
-    // Anti-bot / verification gate: auto-submit is impossible for this
-    // posting. Mark the application as rejected (out of the auto-pilot
-    // queue) and tell the user to apply manually via the Chrome extension.
-    if (err.useChromeExtension || err.manualReviewRequired) {
-      app.status = 'rejected';
-      app.submissionError = String(err?.message || err).slice(0, 2000);
+    // The employer emailed a one-time code before accepting the form.
+    // ApplyPilot can't read the user's email yet, so this one can't be
+    // sent automatically. Nothing was sent.
+    if (err.verificationEmailRequired || err.useChromeExtension || err.manualReviewRequired) {
+      app.status = 'needs_attention';
+      app.submissionError = `${app.company || 'This company'} asked for a code sent to your email before accepting the application. ApplyPilot can't read your email yet, so nothing was sent.`;
       app.submissionReceipt = {
         ok: false,
-        manualApplyRequired: true,
-        reason: 'anti_bot_verification_gate',
-        provider: 'greenhouse',
+        emailCodeRequired: true,
+        reason: 'email_code_gate',
         applyUrl,
         at: new Date().toISOString(),
       };
@@ -453,45 +522,74 @@ async function handleJob(job) {
         app.submissionScreenshotUrls = [...existing, ...err.screenshots];
       }
       await app.save();
-
-      await createNotification(
-        app.userId,
-        'agent_update',
-        `Apply manually: ${app.company || 'employer'}`,
-        `${app.role || 'This role'} at ${app.company || 'the company'} is a strong match, but the employer's site requires email verification that we can't complete automatically. Open the ApplyPilot Chrome extension on the job page to finish applying — it'll take ~30 seconds.`,
-        { applicationId: app.id, updateType: 'manual_apply_required', applyUrl },
-      );
-      return; // do NOT retry, do NOT bubble — terminal state.
+      try {
+        await createNotification(
+          app.userId,
+          'agent_update',
+          `Not sent: ${app.company || 'employer'} asked for an email code`,
+          `${app.company || 'The company'} asked for a code sent to your email before accepting your application for ${app.role || 'the position'}. Nothing was sent. See ApplyPilot, Sent.`,
+          { applicationId: app.id, updateType: 'email_code_required', applyUrl },
+        );
+      } catch (_) { /* best effort */ }
+      return;
     }
 
-    await markFailure(app, err, { needsHuman: !!err.needsHuman || credentialFailure });
-
-    // Notify user of the failure / attention needed. Skip for the known
-    // "no adapter yet" case — it's a product limitation, not a blocker the
-    // user can act on. The row still shows in the Needs attention tab.
-    if ((err.needsHuman || credentialFailure) && !err.unsupportedAts) {
-      await createNotification(
-        app.userId,
-        'agent_update',
-        `Action needed: ${app.company || 'employer'}`,
-        `Your application for ${app.role || 'the position'} at ${app.company || 'the company'} needs your input before it can be submitted.`,
-        { applicationId: app.id, updateType: 'needs_attention' },
-      );
-    } else if ((app.submitAttempts || 0) >= MAX_ATTEMPTS) {
-      await createNotification(
-        app.userId,
-        'agent_update',
-        `Submission failed: ${app.company || 'employer'}`,
-        `Could not submit your application for ${app.role || 'the position'} at ${app.company || 'the company'} after ${MAX_ATTEMPTS} attempts. ${err.message || ''}`.trim(),
-        { applicationId: app.id, updateType: 'failed' },
-      );
+    // After the click, anything other than a clear refusal by the form
+    // means we can't tell whether it reached the company. Never resend.
+    if (err.outcomeUnknown || (progress.submitClicked && !err.formRefused)) {
+      if (Array.isArray(err.screenshots) && err.screenshots.length) {
+        const existing = Array.isArray(app.submissionScreenshotUrls) ? app.submissionScreenshotUrls : [];
+        app.submissionScreenshotUrls = [...existing, ...err.screenshots];
+      }
+      await markOutcomeUnknown(app, err.outcomeUnknown ? 'no_confirmation' : 'error_after_submit');
+      return;
     }
 
-    // Only retry true errors (not needs-human blockers).
-    if (!err.needsHuman && !credentialFailure && (app.submitAttempts || 0) < MAX_ATTEMPTS) {
-      throw err;
+    if (err.needsHuman || credentialFailure) {
+      await markFailure(app, err, { needsHuman: true });
+      if (!err.unsupportedAts) {
+        try {
+          await createNotification(
+            app.userId,
+            'agent_update',
+            `Action needed: ${app.company || 'employer'}`,
+            `Your application for ${app.role || 'the position'} at ${app.company || 'the company'} needs your answer before it can be sent.`,
+            { applicationId: app.id, updateType: 'needs_attention' },
+          );
+        } catch (_) { /* best effort */ }
+      }
+      return;
     }
+
+    // A plain error before the click: nothing was sent, so try again.
+    await markRetryOrFail(app, err);
   }
+}
+
+async function handleJob(job) {
+  if (stopping) return; // shutting down: leave it approved for the next sweep
+  const p = runJob(job);
+  activeSend = p;
+  try {
+    await p;
+  } finally {
+    if (activeSend === p) activeSend = null;
+  }
+}
+
+/**
+ * Stop taking new sends and wait (up to maxMs) for the current one to
+ * finish, so a deploy doesn't cut a form off mid-submit.
+ */
+async function drainSender(maxMs = 270_000) {
+  stopping = true;
+  if (!activeSend) return true;
+  console.log('[submitWorker] waiting for the current send to finish before shutting down');
+  const done = await Promise.race([
+    activeSend.then(() => true, () => true),
+    new Promise((r) => setTimeout(() => r(false), maxMs)),
+  ]);
+  return done;
 }
 
 /**
@@ -506,8 +604,9 @@ async function mountSubmitWorker() {
   }
   const workerId = await boss.work(
     QUEUES.SUBMIT,
-    // One Chrome at a time: each send needs a few hundred MB.
-    { teamSize: 1, teamConcurrency: 1 },
+    // One job per fetch, one Chrome at a time: each send needs a few
+    // hundred MB. Retries are handled by markRetryOrFail + the sweep.
+    { batchSize: 1 },
     async (jobOrJobs) => {
       // pg-boss v10 passes an array; v9 passes a single job. Handle both.
       const jobs = Array.isArray(jobOrJobs) ? jobOrJobs : [jobOrJobs];
@@ -515,8 +614,9 @@ async function mountSubmitWorker() {
         try {
           await handleJob(j);
         } catch (err) {
-          // Let pg-boss record the failure so retry/backoff kicks in.
-          throw err;
+          // Unexpected (e.g. database down). The row stays approved or is
+          // swept later; nothing is resent blindly.
+          console.error('[submitWorker] job crashed:', err?.message || err);
         }
       }
     }
@@ -564,8 +664,17 @@ if (require.main === module) {
  */
 async function startSender() {
   await recoverStuckSends().catch((err) => console.warn('[submitWorker] stuck-send sweep failed:', err.message));
-  setInterval(() => { recoverStuckSends().catch(() => {}); }, 5 * 60 * 1000).unref();
-  return mountSubmitWorker();
+  const unmount = await mountSubmitWorker();
+  const sweep = async () => {
+    if (stopping) return;
+    await recoverStuckSends().catch((err) => console.warn('[submitWorker] stuck-send sweep failed:', err.message));
+    await requeueApproved().catch((err) => console.warn('[submitWorker] approved sweep failed:', err.message));
+  };
+  await sweep();
+  setInterval(sweep, 2 * 60 * 1000).unref();
+  return unmount;
 }
 
-module.exports = { mountSubmitWorker, handleJob, recoverStuckSends, startSender };
+module.exports = {
+  mountSubmitWorker, handleJob, recoverStuckSends, requeueApproved, startSender, drainSender, MAX_ATTEMPTS,
+};

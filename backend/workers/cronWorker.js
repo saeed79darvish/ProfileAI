@@ -18,9 +18,11 @@ function startCron({ inline = false } = {}) {
   const enableExternalJobsCron =
     process.env.ENABLE_EXTERNAL_JOBS_CRON === 'true'
     || process.env.NODE_ENV === 'production';
+  // On in production unless explicitly switched off with
+  // ENABLE_APPLYPILOT_SCOUT_CRON=false (the ApplyPilot off switch).
   const enableApplyPilotScoutCron =
     process.env.ENABLE_APPLYPILOT_SCOUT_CRON === 'true'
-    || process.env.NODE_ENV === 'production';
+    || (process.env.NODE_ENV === 'production' && process.env.ENABLE_APPLYPILOT_SCOUT_CRON !== 'false');
   const enableJobDigestCron =
     process.env.ENABLE_JOB_DIGEST_CRON === 'true'
     || process.env.NODE_ENV === 'production';
@@ -162,8 +164,19 @@ if (require.main === module) {
     console.log('[Cron:worker] ApplyPilot sender off (APPLYPILOT_AUTOSUBMIT is not true)');
   }
 
-  const shutdown = (sig) => {
+  // On a deploy, let an application that is mid-send finish first (Render
+  // waits up to maxShutdownDelaySeconds, set in render.yaml), so a push
+  // never cuts a form off after its submit click.
+  let shuttingDown = false;
+  const shutdown = async (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`[Cron:worker] Received ${sig}, exiting.`);
+    try {
+      const { drainSender } = require('./submitWorker');
+      const finished = await drainSender(270_000);
+      if (!finished) console.warn('[Cron:worker] send still running at shutdown; the sweep will mark it outcome unknown');
+    } catch (_) { /* sender never loaded */ }
     process.exit(0);
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));

@@ -86,4 +86,48 @@ async function hasVisibleCaptcha(page) {
   }).catch(() => false);
 }
 
-module.exports = { getPuppeteer, launchBrowser, hasVisibleCaptcha, closeAllBrowsers };
+/**
+ * What the page shows after the submit click: its visible text (never
+ * scripts or hidden markup, which can contain "thank you" on any form) and
+ * any visible field errors, which mean the form refused the submission.
+ */
+async function readPostSubmit(page) {
+  return page.evaluate(() => {
+    const visible = (n) => {
+      const r = n.getBoundingClientRect();
+      const s = window.getComputedStyle(n);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const errs = new Set();
+    document.querySelectorAll('[role="alert"], .error, .error-message, .field-error, [class*="error" i], [data-testid*="error" i]').forEach((n) => {
+      const t = (n.innerText || '').trim();
+      if (t && t.length < 200 && visible(n)) errs.add(t);
+    });
+    return { text: ((document.body && document.body.innerText) || '').slice(0, 8000), errors: Array.from(errs).slice(0, 8) };
+  }).catch(() => ({ text: '', errors: [] }));
+}
+
+/** The form was submitted but no confirmation was seen: never resend blindly. */
+function outcomeUnknownError(provider, url) {
+  const err = new Error(`${provider} showed no confirmation after submit. URL: ${url}`);
+  err.outcomeUnknown = true;
+  return err;
+}
+
+/** The ATS refused the form (visible field errors): nothing was sent. */
+function formRefusedError(provider, errors) {
+  const err = new Error(`${provider} did not accept the form: ${errors.slice(0, 5).join(' | ')}`);
+  err.formRefused = true;
+  err.needsHuman = true;
+  return err;
+}
+
+/** Adapters call this right before the submit click. */
+function markSubmitClicked(ctx) {
+  if (ctx && ctx.progress) ctx.progress.submitClicked = true;
+}
+
+module.exports = {
+  getPuppeteer, launchBrowser, hasVisibleCaptcha, closeAllBrowsers,
+  readPostSubmit, outcomeUnknownError, formRefusedError, markSubmitClicked,
+};

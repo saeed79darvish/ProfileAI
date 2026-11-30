@@ -4,7 +4,9 @@ const path = require('path');
 const { mapFormFields } = require('./mapFields');
 const { uploadScreenshot } = require('../screenshotUpload');
 
-const { launchBrowser, hasVisibleCaptcha } = require('./browser');
+const {
+  launchBrowser, hasVisibleCaptcha, readPostSubmit, outcomeUnknownError, formRefusedError, markSubmitClicked,
+} = require('./browser');
 
 function parseUrl(url) {
   if (!url) return null;
@@ -334,15 +336,17 @@ async function submit(ctx) {
       throw err;
     }
 
+    markSubmitClicked(ctx);
     await Promise.all([
       page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => null),
       submitEl.click(),
     ]);
+    await new Promise((r) => setTimeout(r, 2_000));
 
-    const body = (await page.content()) || '';
     const url = page.url();
-    const success = /thank you|application submitted|thanks for applying|we have received your application/i.test(body)
-      || /thanks|thank-you|submitted|confirmation/i.test(url);
+    const after = await readPostSubmit(page);
+    const success = /application submitted|thanks for applying|thank you for (applying|your application)|we have received your application/i.test(after.text)
+      || /\/thanks|thank-you|submitted|confirmation/i.test(url);
 
     screenshots.push(await captureStep(page, {
       userId: app.userId,
@@ -352,12 +356,8 @@ async function submit(ctx) {
     }));
 
     if (!success) {
-      const err = new Error(`Lever did not return a clear confirmation page. URL: ${url}`);
-      err.needsHuman = true;
-      err.blockers = [{
-        field: { label: 'Submission confirmation', rawName: 'confirmation_check' },
-        reason: 'confirmation_unclear',
-      }];
+      const err = after.errors.length ? formRefusedError('Lever', after.errors) : outcomeUnknownError('Lever', url);
+      err.screenshots = screenshots.filter((s) => s.url);
       throw err;
     }
 

@@ -1,24 +1,36 @@
 /* ApplyPilot v2 · Sent. Everything the user approved: what needs them
    (an email code, a blocked send), what's in progress, and proof of
    what went through. */
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import styled from 'styled-components';
-import { applyPilotAPI } from '../../../services/api';
 import { useReviewQueue, useApplicationDetail, approveApplication, rejectApplication, markApplied, patchTracking } from '../../../hooks/useApplyPilot';
 import { useToast } from '../../../contexts/ToastContext';
-import { T, Page, Wrap, Row, Col, Card, H1, H2, Muted, Btn, Chip, CompanyMark, Banner, Empty, Loading, Input, Select, ago, clockTime } from './ui';
+import { T, Page, Wrap, Row, Col, Card, H1, H2, Muted, Btn, Chip, CompanyMark, Banner, Empty, Loading, Select, ago, clockTime } from './ui';
 import { bucketOf, SENT_BUCKETS } from './model';
 
 const GROUPS = [
   { key: 'all', label: 'All', test: () => true },
-  { key: 'needs', label: 'Needs you', test: (b) => b === 'code' || b === 'blocked' || b === 'unknown' },
+  { key: 'needs', label: 'Needs you', test: (b) => b === 'code' || b === 'blocked' || b === 'unknown' || b === 'stalled' },
   { key: 'progress', label: 'In progress', test: (b) => b === 'applying' },
   { key: 'sent', label: 'Sent', test: (b) => b === 'sent' },
 ];
 const CHIP = {
-  sent: ['good', 'Sent'], applying: ['info', 'Applying'], code: ['warn', 'Needs a code'], blocked: ['bad', 'Blocked'], unknown: ['warn', 'Check your email'],
+  sent: ['good', 'Sent'], applying: ['info', 'Applying'], stalled: ['warn', 'Not sent yet'], code: ['warn', 'Email code'], blocked: ['bad', 'Blocked'], unknown: ['warn', 'Check your email'],
 };
+
+// Readable message for a failed action (the API sends a code in `error`
+// and sometimes a sentence in `message`).
+export function errText(e) {
+  const d = e?.response?.data || {};
+  if (d.message) return d.message;
+  const code = String(d.error || '');
+  if (/wrong_status:submitting/.test(code)) return 'This application is being sent right now.';
+  if (/already_submitted|wrong_status:submitted/.test(code)) return 'This application was already sent.';
+  if (/already_applied/.test(code)) return 'Already marked as sent.';
+  if (/queue_unavailable/.test(code)) return 'Sending is busy right now. It will go out as soon as it can.';
+  return 'That didn’t work. Try again in a moment.';
+}
 // Sender labels are technical ("Error: Greenhouse (Puppeteer) needs 5 fields…").
 const shotLabel = (l) => {
   const t = String(l || '');
@@ -121,8 +133,15 @@ export default function Sent() {
 function Receipt({ id, onChanged }) {
   const { data: d, loading, refetch } = useApplicationDetail(id);
   const toast = useToast();
-  const [code, setCode] = useState('');
   const [busy, setBusy] = useState('');
+  // The list refreshes on its own; keep the open receipt in step with it
+  // while a send can still change state.
+  const live = d && ['approved', 'submitting'].includes(d.dbStatus);
+  useEffect(() => {
+    if (!live) return undefined;
+    const t = setInterval(() => { refetch(); }, 20000);
+    return () => clearInterval(t);
+  }, [live, refetch]);
 
   if (loading && !d) return <Card $pad={0} style={{ flex: '999 1 520px' }}><Loading variant="detail" /></Card>;
   if (!d) return null;
@@ -135,20 +154,23 @@ function Receipt({ id, onChanged }) {
   const run = async (key, fn, ok) => {
     setBusy(key);
     try { await fn(); if (ok) toast.success(ok); onChanged(); refetch(); }
-    catch (e) { toast.error(e?.response?.data?.message || e?.response?.data?.error || 'That didn’t work. Try again in a moment.'); }
+    catch (e) { toast.error(errText(e)); }
     finally { setBusy(''); }
   };
 
-  // Approved but never picked up by the sender (automatic sending off,
-  // or the queue is down): say so instead of claiming it's in progress.
-  const waiting = b === 'applying' && d.dbStatus === 'approved' && !d.lastSubmitAttemptAt;
+  // Approved and waiting for the sender (it starts within a few minutes),
+  // or a retry after a failure before the submit click.
+  const queued = d.dbStatus === 'approved';
+  const retrying = queued && /^Trying again/i.test(String(d.submissionError || ''));
+  const approvedAt = d.approvedAt || d.updatedAt;
   const steps = [
     d.scoutedAt && { s: 'done', label: 'Found a match', time: clockTime(d.scoutedAt) },
-    { s: 'done', label: 'You approved it', time: clockTime(d.lastSubmitAttemptAt || d.submittedAt || d.updatedAt) },
-    waiting && { s: 'warn', label: 'Waiting to send', time: 'Not started yet' },
-    b === 'applying' && !waiting && { s: 'now', label: `Filling in the form on ${d.company}’s site`, time: 'In progress' },
-    b === 'applying' && !waiting && { s: 'todo', label: `Waiting for ${d.company} to confirm`, time: '' },
-    b === 'code' && { s: 'warn', label: 'The site asked for the code it emailed you', time: clockTime(d.lastSubmitAttemptAt) },
+    { s: 'done', label: 'You approved it', time: clockTime(approvedAt) },
+    b === 'applying' && queued && { s: 'now', label: retrying ? 'Trying again' : 'Waiting to send', time: retrying ? 'The last try stopped before submitting; nothing was sent' : 'Starts within a few minutes' },
+    b === 'stalled' && { s: 'warn', label: 'Not sent yet', time: `Approved ${ago(approvedAt)}` },
+    b === 'applying' && !queued && { s: 'now', label: `Filling in the form on ${d.company}’s site`, time: 'In progress' },
+    (b === 'applying' || b === 'stalled') && { s: 'todo', label: `Waiting for ${d.company} to confirm`, time: '' },
+    b === 'code' && { s: 'warn', label: `${d.company} asked for a code it emailed you`, time: clockTime(d.lastSubmitAttemptAt) },
     b === 'blocked' && { s: 'bad', label: 'Stopped before submitting', time: clockTime(d.lastSubmitAttemptAt) },
     b === 'unknown' && { s: 'warn', label: 'We couldn\u2019t confirm the result', time: clockTime(d.lastSubmitAttemptAt) },
     b === 'sent' && { s: 'done', label: manual ? 'You finished it on their site' : `We submitted the form on ${d.company}’s site`, time: clockTime(d.submittedAt) },
@@ -175,14 +197,20 @@ function Receipt({ id, onChanged }) {
 
       {b === 'code' && (
         <Banner $tone="warn" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-          <span><strong>The job site emailed you a code</strong> to confirm it's really you. Find it in your inbox and enter it here to finish sending.</span>
+          <span><strong>{d.company} asked for a code it emailed you</strong> before accepting the application. ApplyPilot can’t read your email yet, so nothing was sent. Trying again sometimes works; otherwise finish it on their site with the resume and answers below.</span>
           <Row $gap={8}>
-            <label htmlFor="ap-code" style={{ fontWeight: 600 }}>Code</label>
-            <Input id="ap-code" value={code} maxLength={16} onChange={(e) => setCode(e.target.value.replace(/[^a-z0-9]/gi, ''))} placeholder="From the email" style={{ width: 180, letterSpacing: '0.1em' }} />
-            <Btn $kind="primary" disabled={code.length < 4 || !!busy}
-              onClick={() => run('code', () => applyPilotAPI.resolveApplication(id, { action: 'retry', verificationCode: code }), 'Finishing the application')}>
-              {busy === 'code' ? 'Sending…' : 'Finish sending'}
-            </Btn>
+            <Btn $kind="primary" disabled={!!busy} onClick={() => run('retry', () => approveApplication(id), 'Trying again')}>Try again</Btn>
+            {siteUrl && <Btn as="a" href={siteUrl} target="_blank" rel="noopener noreferrer">Finish it on their site</Btn>}
+            <Btn $kind="ghost" disabled={!!busy} onClick={() => run('done', () => markApplied(id, { note: 'Finished on company site after an email code' }), 'Marked as sent')}>I finished it myself</Btn>
+          </Row>
+        </Banner>
+      )}
+
+      {b === 'stalled' && (
+        <Banner $tone="warn" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+          <span><strong>Not sent yet.</strong> Sending hasn’t started for this application. It goes out on its own as soon as sending is running again. Nothing has been sent to {d.company}.</span>
+          <Row $gap={8}>
+            <Btn $kind="primary" disabled={!!busy} onClick={() => run('retry', () => approveApplication(id), 'Asked to send it again')}>Send it now</Btn>
           </Row>
         </Banner>
       )}
@@ -236,17 +264,7 @@ function Receipt({ id, onChanged }) {
         {siteUrl && <a href={d.job?.jobUrl || siteUrl} target="_blank" rel="noopener noreferrer" style={{ fontWeight: 700 }}>Original job post</a>}
       </Row>
 
-      {waiting && (
-        <Banner $tone="warn" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-          <span>Automatic sending hasn't picked this up. You can finish it on {d.company}'s site now; your resume and answers are ready.</span>
-          <Row $gap={8}>
-            {siteUrl && <Btn as="a" href={siteUrl} target="_blank" rel="noopener noreferrer" $kind="primary">Open their site</Btn>}
-            <Btn disabled={!!busy} onClick={() => run('done', () => markApplied(id, { note: 'Finished on company site' }), 'Marked as sent')}>I finished applying</Btn>
-          </Row>
-        </Banner>
-      )}
-
-      {b === 'applying' && d.dbStatus === 'approved' && (
+      {queued && (
         <Banner>
           <span style={{ flex: '1 1 300px' }}>Changed your mind? You can stop it until the form is submitted.</span>
           <Btn disabled={!!busy} onClick={() => run('stop', () => rejectApplication(id, 'stopped_before_submit'), 'Stopped. It’s in Review under Skipped.')}>Stop sending</Btn>

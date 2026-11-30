@@ -2,8 +2,11 @@
    plain-language buckets every screen shares, so Dashboard, Review and
    Sent can never disagree about where an application belongs. */
 
-const CODE_RE = /verification code|security code|8-character|email code|enter the code/i;
-const CHECK_RE = /captcha|security check|human|bot detect|cloudflare|challenge/i;
+const CODE_RE = /verification code|security code|8-character|email code|enter the code|code sent to your email/i;
+const CHECK_RE = /captcha|security check|human|bot detect|cloudflare|challenge|can.t send applications on|did not accept the form|tried \d+ times/i;
+// An approved application the sender hasn't started this long after it
+// was approved: sending is off or behind. The sender sweeps every 2 min.
+const STALLED_MS = 20 * 60 * 1000;
 // The sender couldn't tell whether the form was submitted (timeout, crash).
 const UNKNOWN_RE = /couldn.t confirm whether/i;
 
@@ -17,7 +20,11 @@ export function bucketOf(row) {
   const err = String(row?.submissionError || '');
   if (db === 'rejected') return 'skipped';
   if (db === 'submitted') return 'sent';
-  if (db === 'approved' || db === 'submitting') return 'applying';
+  if (db === 'submitting') return 'applying';
+  if (db === 'approved') {
+    const since = new Date(row?.updatedAt || 0).getTime();
+    return since && Date.now() - since > STALLED_MS ? 'stalled' : 'applying';
+  }
   if (db === 'needs_attention' || db === 'failed' || db === 'error') {
     if (UNKNOWN_RE.test(err)) return 'unknown';
     if (CODE_RE.test(err)) return 'code';
@@ -41,12 +48,12 @@ export function canAutoSend(row) {
 }
 
 export const REVIEW_BUCKETS = new Set(['question', 'ready', 'preparing']);
-export const SENT_BUCKETS = new Set(['applying', 'code', 'blocked', 'unknown', 'sent']);
-export const NEEDS_YOU = new Set(['question', 'code', 'blocked', 'unknown']);
+export const SENT_BUCKETS = new Set(['applying', 'stalled', 'code', 'blocked', 'unknown', 'sent']);
+export const NEEDS_YOU = new Set(['question', 'code', 'blocked', 'unknown', 'stalled']);
 
 export function splitQueue(queue) {
   const rows = Array.isArray(queue) ? queue : [];
-  const by = { ready: [], preparing: [], question: [], code: [], blocked: [], unknown: [], applying: [], sent: [], skipped: [] };
+  const by = { ready: [], preparing: [], question: [], code: [], blocked: [], unknown: [], stalled: [], applying: [], sent: [], skipped: [] };
   rows.forEach((r) => { by[bucketOf(r)].push(r); });
   return by;
 }
@@ -74,7 +81,8 @@ export function needsText(row) {
   const b = bucketOf(row);
   const err = String(row?.submissionError || '').trim();
   if (b === 'unknown') return { title: `${row.company}: did it go through?`, why: 'We couldn\u2019t confirm the result. Check your email for a confirmation, then tell us.', cta: 'Tell us', to: `/applypilot/sent/${row.id}` };
-  if (b === 'code') return { title: `${row.company}: enter the email code`, why: 'The job site emailed you a code to confirm it’s you. Enter it to finish sending.', cta: 'Enter code', to: `/applypilot/sent/${row.id}` };
+  if (b === 'stalled') return { title: `${row.company}: not sent yet`, why: 'Sending hasn’t started. It goes out as soon as sending is running again, or you can ask for it again now.', cta: 'See it', to: `/applypilot/sent/${row.id}` };
+  if (b === 'code') return { title: `${row.company}: asked for an email code`, why: 'The company emailed you a code before accepting the application. ApplyPilot can’t read your email yet, so nothing was sent.', cta: 'See options', to: `/applypilot/sent/${row.id}` };
   if (b === 'blocked') return { title: `${row.company}: couldn’t finish sending`, why: err ? shorten(err) : 'The site stopped the application. Try again or finish it on their site.', cta: 'Fix it', to: `/applypilot/sent/${row.id}` };
   return { title: `${row.company}: a question only you can answer`, why: err ? shorten(err) : 'The form asks something your profile doesn’t say.', cta: 'Answer', to: `/applypilot/review/${row.id}` };
 }

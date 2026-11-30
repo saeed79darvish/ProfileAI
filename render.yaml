@@ -258,6 +258,9 @@ services:
     # time). It used to run inside the 512MB API and took it down.
     plan: standard
     region: oregon           # match the API service's region
+    # A deploy waits for an ApplyPilot send in progress (at most 4 minutes)
+    # instead of cutting the form off mid-submit.
+    maxShutdownDelaySeconds: 300
     rootDir: backend
     # Chrome lands in backend/.cache/puppeteer (backend/.puppeteerrc.cjs);
     # remove half-finished downloads so a broken cache can't stick.

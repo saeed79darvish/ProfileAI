@@ -21,7 +21,9 @@ const { uploadScreenshot } = require('../screenshotUpload');
 // Lazy Puppeteer loader
 // ──────────────────────────────────────────────────────────────────────────────
 
-const { launchBrowser, hasVisibleCaptcha } = require('./browser');
+const {
+  launchBrowser, hasVisibleCaptcha, readPostSubmit, outcomeUnknownError, formRefusedError, markSubmitClicked,
+} = require('./browser');
 
 // ──────────────────────────────────────────────────────────────────────────────
 // URL matching
@@ -138,6 +140,15 @@ async function harvestFieldsFromDom(page) {
       return el.placeholder || el.name || el.id || '';
     };
 
+    // Ashby marks required questions with an asterisk or a "required"
+    // class on the label instead of the input's required attribute.
+    const markedRequired = (el) => {
+      const container = el.closest('[class*="Field" i], [class*="Question" i], [data-testid*="field"], fieldset');
+      if (!container) return false;
+      const lb = container.querySelector('label, legend');
+      return /\*\s*$/.test((lb && lb.textContent || '').trim()) || !!container.querySelector('label [class*="required" i], [class*="required" i] > label');
+    };
+
     for (const el of nodes) {
       const type = (el.type || '').toLowerCase();
       const key  = el.name || el.id;
@@ -159,10 +170,32 @@ async function harvestFieldsFromDom(page) {
         label:    resolveLabel(el),
         description: el.placeholder || '',
         type: type || (isTextarea ? 'textarea' : (isSelect ? 'select' : 'text')),
-        required: !!el.required || el.getAttribute('aria-required') === 'true',
+        required: !!el.required || el.getAttribute('aria-required') === 'true' || markedRequired(el),
         options:  opts,
       });
     }
+
+    // Yes/No questions are two buttons, not inputs. Give each a synthetic
+    // name so it can be mapped, filled by clicking, and checked as required.
+    const groups = Array.from(root.querySelectorAll('div, fieldset')).filter((g) => {
+      const btns = Array.from(g.children).filter((c) => c.tagName === 'BUTTON');
+      if (btns.length !== 2) return false;
+      const t = btns.map((b) => (b.textContent || '').trim().toLowerCase()).sort().join('|');
+      return t === 'no|yes';
+    });
+    groups.forEach((g, i) => {
+      const container = g.closest('[class*="Field" i], [class*="Question" i], [data-testid*="field"], fieldset') || g.parentElement;
+      const lb = container && container.querySelector('label, legend, [class*="label" i]');
+      const label = ((lb && !lb.contains(g) ? lb.textContent : '') || '').trim();
+      if (!label) return;
+      const key = `yesno:${i}`;
+      g.setAttribute('data-ap-yesno', key);
+      fields.push({
+        name: key, rawName: key, label, description: '', type: 'yesno',
+        required: /\*\s*$/.test(label) || !!(container && container.querySelector('[class*="required" i]')),
+        options: [{ label: 'Yes', value: 'Yes' }, { label: 'No', value: 'No' }],
+      });
+    });
 
     return fields;
   }, FORM_ROOT);
@@ -170,6 +203,17 @@ async function harvestFieldsFromDom(page) {
 
 async function fillField(page, name, value, fieldMeta) {
   if (value == null || value === '') return false;
+
+  if (String(name).startsWith('yesno:')) {
+    const want = /^(y|yes|true)$/i.test(String(value).trim()) ? 'yes' : 'no';
+    return !!(await page.evaluate((key, w) => {
+      const g = document.querySelector(`[data-ap-yesno="${key}"]`);
+      const btn = g && Array.from(g.children).find((b) => (b.textContent || '').trim().toLowerCase() === w);
+      if (!btn) return false;
+      btn.click();
+      return true;
+    }, name, want));
+  }
 
   const safeName = String(name)
     .replace(/\\/g, '\\\\')
@@ -269,25 +313,24 @@ async function findSubmitElement(page) {
 }
 
 /** Check whether the post-submit page looks like a Ashby confirmation. */
-async function isConfirmationPage(page) {
-  const url  = page.url();
-  const body = (await page.content()) || '';
-
-  // URL patterns
+async function isConfirmationPage(page, text) {
+  const url = page.url();
   if (/\/confirmation|\/thank-you|\/submitted|\/success/i.test(url)) return true;
 
-  // On-page text / React component rendered text
+  // Visible text only: scripts and hidden markup can mention success on
+  // the form page itself.
   if (
-    /your application (has been|was) (submitted|received)|application submitted|thank you for applying|thanks for (your application|applying)|we[''`]?ve received your application/i.test(body)
+    /your application (has been|was) (submitted|received)|application submitted|thank you for applying|thanks for (your application|applying)|we[''`]?ve received your application/i.test(text)
   ) return true;
 
-  // Ashby often renders a specific element
-  const confirmEl = await page.$(
-    '[data-testid*="confirmation"], [data-testid*="success"], [class*="Confirmation"], [class*="SuccessPage"]',
-  );
-  if (confirmEl) return true;
-
-  return false;
+  // A success component only counts once the application form is gone.
+  return page.evaluate(() => {
+    if (document.querySelector('.ashby-application-form-container form, #_systemfield_resume')) return false;
+    const el = document.querySelector('[data-testid*="confirmation"], [data-testid*="success"], [class*="Confirmation"], [class*="SuccessPage"]');
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }).catch(() => false);
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -316,7 +359,9 @@ async function submit(ctx) {
 
   try {
     // ── 1. Load the apply page ─────────────────────────────────────────────
-    await page.goto(toApplyFormUrl(applyUrl), { waitUntil: 'networkidle2', timeout: 60_000 });
+    // Not networkidle2: Ashby keeps analytics requests open, so it can
+    // time out on a page that is ready. The selector wait below is the gate.
+    await page.goto(toApplyFormUrl(applyUrl), { waitUntil: 'domcontentloaded', timeout: 60_000 });
 
     // Ashby React forms need a moment to hydrate
     await page.waitForSelector(
@@ -422,7 +467,17 @@ async function submit(ctx) {
       };
     }
 
-    // ── 7. Submit ─────────────────────────────────────────────────────────
+    // ── 7. Required check: catch blanks before the click, by name ───────
+    const unanswered = fields.filter((f) => f.required && f.type !== 'file'
+      && !Object.prototype.hasOwnProperty.call(mapped.values || {}, f.name));
+    if (unanswered.length) {
+      const err = new Error(`Ashby form has ${unanswered.length} required question${unanswered.length === 1 ? '' : 's'} we couldn't answer.`);
+      err.needsHuman = true;
+      err.blockers = unanswered.map((f) => ({ field: f, label: f.label, name: f.name, reason: 'required_unanswered' }));
+      throw err;
+    }
+
+    // ── 8. Submit ─────────────────────────────────────────────────────────
     const submitEl = await findSubmitElement(page);
     if (!submitEl) {
       const err = new Error('Could not locate Ashby submit button.');
@@ -434,15 +489,17 @@ async function submit(ctx) {
       throw err;
     }
 
+    markSubmitClicked(ctx);
     await Promise.all([
       page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => null),
       submitEl.click(),
     ]);
 
     // Give the React confirmation component time to render
-    await new Promise((r) => setTimeout(r, 2_000));
+    await new Promise((r) => setTimeout(r, 3_000));
 
-    const confirmed = await isConfirmationPage(page);
+    const after = await readPostSubmit(page);
+    const confirmed = await isConfirmationPage(page, after.text);
 
     screenshots.push(await captureStep(page, {
       userId: app.userId,
@@ -452,14 +509,7 @@ async function submit(ctx) {
     }));
 
     if (!confirmed) {
-      const err = new Error(
-        `Ashby did not return a clear confirmation page. URL: ${page.url()}`,
-      );
-      err.needsHuman = true;
-      err.blockers   = [{
-        field:  { label: 'Submission confirmation', rawName: 'confirmation_check' },
-        reason: 'confirmation_unclear',
-      }];
+      const err = after.errors.length ? formRefusedError('Ashby', after.errors) : outcomeUnknownError('Ashby', page.url());
       throw err;
     }
 

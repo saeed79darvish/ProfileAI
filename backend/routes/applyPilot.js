@@ -310,33 +310,24 @@ async function enqueueSubmissionForApplication(app, options = {}) {
     app.approvedAt = app.approvedAt || new Date();
   }
   app.submissionError = null;
+  // The user asked for this send, so it gets a fresh set of tries.
+  app.submitAttempts = 0;
   await app.save();
 
-  // Hybrid mode (APPLYPILOT_AUTOSUBMIT=off, the production default):
-  // We persist the approval but DO NOT enqueue browser-based submission.
-  // The user clicks through to the ATS apply URL and submits manually,
-  // then comes back to mark the row 'submitted' via the tracking endpoint.
-  // Returning success here (instead of 410) is what unblocks the demo:
-  // the UI flow stays identical, only the submit step is human-driven.
-  if (!featureFlags.applyPilotAutoSubmit) {
-    return { alreadyQueued: false, status: app.status, jobId: null, autoSubmit: false };
-  }
-
+  // Always queue it. The sender (cron worker) takes it when it runs; if
+  // sending is switched off or the queue is down, the row stays
+  // "approved" and the sender's sweep picks it up once it is back.
+  void prevStatus; void prevApprovedAt; void prevSubmissionError;
   const jobId = await enqueue(QUEUES.SUBMIT, { appId: app.id }, {
     singletonKey: `submit:${app.id}`,
+    retryLimit: 0,
   });
-  if (!jobId) {
-    // Do not leave the row in "approved" when queueing failed.
-    app.status = prevStatus;
-    app.approvedAt = prevApprovedAt;
-    app.submissionError = prevSubmissionError;
-    await app.save();
-
-    const err = new Error('queue_unavailable');
-    err.status = 503;
-    throw err;
-  }
-  return { alreadyQueued: false, status: app.status, jobId, autoSubmit: true };
+  return {
+    alreadyQueued: false,
+    status: app.status,
+    jobId: jobId || null,
+    autoSubmit: featureFlags.applyPilotAutoSubmit,
+  };
 }
 
 function appendResolution(receipt, resolution) {
@@ -990,7 +981,7 @@ router.get('/queue', async (req, res) => {
         where.status = req.query.status;
       }
     }
-    const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+    const limit = Math.min(parseInt(req.query.limit, 10) || 200, 300);
     const apps = await ApplyPilotApplication.findAll({
       where, order: [['createdAt', 'DESC']], limit,
     });
@@ -1488,7 +1479,8 @@ router.post('/applications/:appId/mark-applied', async (req, res) => {
     app.trackingStatus = 'applied';
     // Treat a manual submit as a terminal state for the prep pipeline
     // so the candidate's dashboard counts it under "Applied".
-    if (['prepared', 'needs_attention', 'failed', 'error'].includes(app.status)) {
+    // 'approved' too: otherwise the sender could later send it again.
+    if (['prepared', 'approved', 'needs_attention', 'failed', 'error'].includes(app.status)) {
       app.status = 'submitted';
       app.submittedAt = app.submittedAt || now;
       app.submissionReceipt = {
@@ -1682,6 +1674,12 @@ router.post('/applications/:appId/preview', async (req, res) => {
   // try, which made `adapter?.name` in the catch throw ReferenceError
   // and turn graceful 200 fallbacks into unhandled rejections.
   let adapter = null;
+  // The preview drives Chrome. Inside the 512MB API that ran out of
+  // memory and took production down (2026-11-23), so it only runs where
+  // the sender is allowed inline (local development).
+  if (process.env.NODE_ENV === 'production' && process.env.APPLYPILOT_SUBMIT_INLINE !== 'true') {
+    return res.status(503).json({ error: 'preview_unavailable', message: "Form preview isn't available right now." });
+  }
   try {
     const app = await ApplyPilotApplication.findOne({
       where: { id: req.params.appId, userId: req.userId },
@@ -1802,12 +1800,15 @@ router.post('/applications/:appId/approve', async (req, res) => {
     });
     if (!app) return res.status(404).json({ error: 'not_found' });
 
-    // Approve is only valid once prep is complete or needs re-try review.
-    if (!['prepared', 'needs_attention', 'failed'].includes(app.status)) {
-      return res.status(409).json({
-        error: 'wrong_status',
-        message: `Application is ${app.status}, can only approve from prepared/needs_attention/failed`,
-      });
+    // Valid once prep is complete, for a retry, or to send again an
+    // approved application that is still waiting.
+    if (!['prepared', 'needs_attention', 'failed', 'approved'].includes(app.status)) {
+      const message = app.status === 'submitting'
+        ? 'This application is being sent right now.'
+        : app.status === 'submitted'
+          ? 'This application was already sent.'
+          : 'This application is still being prepared.';
+      return res.status(409).json({ error: 'wrong_status', message });
     }
 
     // Apply any last-second edits from the Review screen.
@@ -2372,6 +2373,7 @@ function serializeQueueRow(app) {
     dbStatus: app.status,
     submittedAt: app.submittedAt || null,
     lastSubmitAttemptAt: app.lastSubmitAttemptAt || null,
+    approvedAt: app.approvedAt || null,
     submissionError: app.submissionError || null,
     submitAttempts: app.submitAttempts || 0,
     atsProvider: app.atsProvider || null,

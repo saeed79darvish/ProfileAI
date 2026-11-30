@@ -240,6 +240,20 @@ function inferAtsProvider({ job, kind, applicationUrl, jobUrl }) {
   return 'custom';
 }
 
+const SENDABLE_HOST_RE = /(^|\.)(greenhouse\.io|lever\.co|ashbyhq\.com)$/i;
+
+function sendableApplyUrl(job, kind, applyUrl) {
+  if (!applyUrl) return null;
+  let host = '';
+  try { host = new URL(applyUrl).hostname; } catch (_) { return null; }
+  if (SENDABLE_HOST_RE.test(host)) return applyUrl;
+  if (kind !== 'external') return null;
+  const { canonicalApplyUrl } = require('./ats/realQuestions');
+  return canonicalApplyUrl({
+    source: job.source, boardToken: job.boardToken, externalId: job.externalId, applyUrl,
+  });
+}
+
 function isWithinCooldown(app, cutoff) {
   const anchor = app.submittedAt || app.rejectedAt || app.updatedAt || app.createdAt;
   if (!anchor) return false;
@@ -248,7 +262,13 @@ function isWithinCooldown(app, cutoff) {
 
 async function runScout() {
   const configs = await ApplyPilotConfig.findAll({ where: { state: 'running' } });
+  const { User } = require('../models');
+  const { userCanAccessApplyPilot } = require('../config/featureFlags');
   for (const cfg of configs) {
+    // Users who lost access (flag off, not on the allowlist) cost AI
+    // spend for nothing: skip them until access comes back.
+    const user = await User.findByPk(cfg.userId, { attributes: ['id', 'email', 'role'] }).catch(() => null);
+    if (!userCanAccessApplyPilot(user)) continue;
     try {
       await scoutForUser(cfg);
     } catch (err) {
@@ -476,8 +496,10 @@ async function scoutForUser(cfg) {
     if (!surfaceMode) continue;
     if (score.match < HARD_FLOOR) continue;
 
-    // Only surface jobs that can actually be submitted later.
-    const applicationUrl = resolveApplicationUrl(job);
+    // Only surface jobs ApplyPilot can actually send: a Greenhouse, Lever
+    // or Ashby form, or a company page we can map to its Greenhouse form.
+    const rawApplyUrl = resolveApplicationUrl(job);
+    const applicationUrl = sendableApplyUrl(job, kind, rawApplyUrl);
     if (!applicationUrl) {
       noApplyUrl += 1;
       continue;

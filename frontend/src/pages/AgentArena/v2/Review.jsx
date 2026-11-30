@@ -8,7 +8,7 @@ import styled from 'styled-components';
 import {
   useReviewQueue, useApplicationDetail, approveApplication, rejectApplication, reopenApplication,
   rejectApplicationsBulk, deleteApplication,
-  previewApplication, regenerateResume, regenerateCoverLetter, regenerateAnswer, patchAnswers,
+  regenerateResume, regenerateCoverLetter, regenerateAnswer, patchAnswers,
   markApplied, downloadResumePdf,
 } from '../../../hooks/useApplyPilot';
 import { useAuth } from '../../../contexts/AuthContext';
@@ -18,6 +18,7 @@ import ResumePreviewModal from '../../../components/ResumePreviewModal';
 import { TailoredResumeRender } from '../ReviewPage';
 import { T, Page, Row, Col, Card, H1, H2, Muted, Btn, Chip, CompanyMark, Banner, Empty, Loading, SkeletonRows, Input, Textarea, fitOf, ago } from './ui';
 import { bucketOf, scoutedTime, canAutoSend, isSensitiveQuestion } from './model';
+import { errText } from './Sent';
 
 const Layout = styled.div`
   display: flex; flex-wrap: wrap; align-items: stretch; min-height: calc(100vh - 140px);
@@ -179,7 +180,6 @@ function Detail({ id, position, total, onDone, onChanged }) {
   const [answers, setAnswers] = useState(null);
   const [fix, setFix] = useState({});
   const [busy, setBusy] = useState('');
-  const [manual, setManual] = useState(false);
   const [preview, setPreview] = useState(null);
   const [resumeOpen, setResumeOpen] = useState(false);
 
@@ -210,7 +210,7 @@ function Detail({ id, position, total, onDone, onChanged }) {
   const run = async (key, fn, okMsg) => {
     setBusy(key);
     try { const r = await fn(); if (okMsg) toast.success(okMsg); return r; }
-    catch (e) { toast.error(e?.response?.data?.message || 'That didn’t work. Try again in a moment.'); return null; }
+    catch (e) { toast.error(errText(e)); return null; }
     finally { setBusy(''); }
   };
 
@@ -219,8 +219,8 @@ function Detail({ id, position, total, onDone, onChanged }) {
     if (!res) return;
     const body = res.data || res;
     onChanged();
-    if (body.autoSubmit === false) { setManual(true); return; }
-    toast.success(`Applying to ${d.company} for you. Follow it in Sent.`);
+    void body;
+    toast.success(`Approved. ApplyPilot sends it to ${d.company} in the next few minutes. Follow it in Sent.`);
     onDone(id);
   };
   const skip = async () => { if (await run('skip', () => rejectApplication(id, 'skipped_in_review'))) { onChanged(); onDone(id); } };
@@ -244,10 +244,6 @@ function Detail({ id, position, total, onDone, onChanged }) {
   const download = async () => {
     const r = await run('pdf', () => downloadResumePdf(id));
     if (r?.data) { const url = URL.createObjectURL(r.data); window.open(url, '_blank', 'noopener'); setTimeout(() => URL.revokeObjectURL(url), 60000); }
-  };
-  const seeForm = async () => {
-    const r = await run('preview', () => previewApplication(id));
-    if (r) setPreview(r.data?.preview || r.data || {});
   };
 
   return (
@@ -399,25 +395,17 @@ function Detail({ id, position, total, onDone, onChanged }) {
         <Decide>
           <Row $gap={8}>
             <Btn onClick={skip} disabled={!!busy}>Skip this job</Btn>
-            {!selfFinish && <Btn $kind="ghost" onClick={seeForm} disabled={!!busy || b === 'preparing'}>{busy === 'preview' ? 'Filling in the form… (about a minute)' : 'See the filled form'}</Btn>}
           </Row>
           <Row $gap={14}>
             {total > 0 && position > 0 && <Muted $size={14}>{position} of {total}</Muted>}
-            {selfFinish && !manual && (
+            {selfFinish && (
               <>
                 <span style={{ fontWeight: 600, color: T.ink2, maxWidth: 380 }}>ApplyPilot can't send to {d.company}'s site, so this one is yours to finish. Everything is ready to copy.</span>
                 {postUrl && <Btn as="a" href={postUrl} target="_blank" rel="noopener noreferrer">Open their site</Btn>}
                 <Btn $kind="primary" onClick={iApplied} disabled={busy === 'applied'}>I finished applying</Btn>
               </>
             )}
-            {manual && (
-              <>
-                <span style={{ fontWeight: 600, color: T.warn, maxWidth: 360 }}>Automatic sending is off, so finish this one on {d.company}'s site.</span>
-                {siteUrl && <Btn as="a" href={siteUrl} target="_blank" rel="noopener noreferrer">Open their site</Btn>}
-                <Btn $kind="primary" onClick={iApplied} disabled={busy === 'applied'}>I finished applying</Btn>
-              </>
-            )}
-            {!manual && !selfFinish && (b === 'question'
+            {!selfFinish && (b === 'question'
               ? <span style={{ fontWeight: 600, color: T.warn }}>Answer the question above to send</span>
               : <Btn $kind="primary" $size="lg" onClick={() => approve()} disabled={!!busy || b === 'preparing'}>{busy === 'send' ? 'Sending…' : 'Approve and send'}</Btn>)}
           </Row>

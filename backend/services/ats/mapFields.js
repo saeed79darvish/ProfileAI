@@ -235,15 +235,22 @@ function answerSensitiveFromMemory(fields, memory) {
   const mapped = {};
   const remaining = [];
   const blockers = [];
+  // Answers the candidate gave when a send paused (topic "answers", keyed
+  // by the question). Any question they answered is reused as-is, so the
+  // same question never comes back; the AI only sees the rest.
+  const saved = (Array.isArray(memory) ? memory : []).filter((m) => m && m.topic === 'answers');
   for (const f of fields) {
-    if (!isSensitiveQuestion(f.label)) { remaining.push(f); continue; }
-    const prior = rememberedAnswer(f.label, memory);
+    const prior = rememberedAnswer(f.label, saved);
     const isChoice = Array.isArray(f.options) && f.options.length > 0;
     const value = prior == null ? null
       : (isChoice ? coerceAnswerToOption(prior, f.options, { multi: f.type === 'multi_select' || f.type === 'checkbox-group' }) : prior);
-    if (value != null && value !== '' && !(Array.isArray(value) && !value.length)) {
+    const hasValue = value != null && value !== '' && !(Array.isArray(value) && !value.length);
+    if (hasValue) {
       mapped[f.name || f.id] = value;
-    } else if (f.required) {
+      continue;
+    }
+    if (!isSensitiveQuestion(f.label)) { remaining.push(f); continue; }
+    if (f.required) {
       blockers.push({ field: f, reason: 'A legal or personal question only you can answer. Answer once and we’ll reuse it.' });
     }
     // Optional sensitive questions are left blank rather than guessed.
