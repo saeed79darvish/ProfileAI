@@ -62,12 +62,29 @@ test('judgeBoard rejects non-tech companies, however many jobs they have', () =>
     ...Array.from({ length: 130 }, () => ['Mechanical Engineer II', 'Long Beach, CA']),
   ]));
   assert.equal(space.status, 'validated');
+  // A real tech team inside a non-tech company counts (The New York Times: 16 of 113); a token one does not
+  // (Carvana: 9 of 1,485).
+  const news = b.judgeBoard({ platform: 'greenhouse', boardToken: 'nyt' }, gh([
+    ...Array.from({ length: 16 }, (_, i) => [`Senior Software Engineer ${i}`, 'New York, NY']),
+    ...Array.from({ length: 97 }, () => ['Senior Video Journalist', 'New York, NY']),
+  ]));
+  assert.equal(news.status, 'validated');
+  const cars = b.judgeBoard({ platform: 'greenhouse', boardToken: 'carvana' }, gh([
+    ...Array.from({ length: 9 }, () => ['Systems Administrator', 'Tempe, AZ']),
+    ...Array.from({ length: 400 }, () => ['Customer Delivery Driver', 'Phoenix, AZ']),
+  ]));
+  assert.equal(cars.reason, 'not_tech');
+});
+
+test('canReactivate brings back boards the cap or an earlier import rule switched off', () => {
+  assert.equal(b.canReactivate({ isActive: false, syncError: 'Removed by board import: not_tech' }), true);
 });
 
 test('isSoftwareTitle counts software, data and IT work, not trades named engineer', () => {
   for (const t of ['Senior Software Engineer', 'Data Scientist', 'Machine Learning Researcher', 'Cybersecurity Engineer',
     'Linux Engineer', 'Forward Deployed Engineer', 'Product Manager', 'ServiceNow Developer', 'Robotics Autonomy Engineer',
-    'Frontend Engineer', 'Site Reliability Engineer', 'Cloud Platform Engineer', 'Quantitative Researcher', 'Systems Administrator']) {
+    'Frontend Engineer', 'Site Reliability Engineer', 'Cloud Platform Engineer', 'Quantitative Researcher', 'Systems Administrator',
+    'Engineering Manager', 'Director of Engineering', 'System Engineer']) {
     assert.equal(b.isSoftwareTitle(t), true, t);
   }
   for (const t of ['Civil Engineer', 'Project Engineer', 'Building Engineer I', 'Fire Protection Engineer', 'Architect',

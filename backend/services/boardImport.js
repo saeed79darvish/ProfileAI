@@ -20,7 +20,8 @@ const { PLATFORMS, cleanSlug, isUs, isDemoSlug, isAgencyName, displayName, jobsO
 
 // Bumped whenever judgeBoard's rule changes: candidates judged under an older rule are checked again, and boards
 // the import added that fail the new rule are switched off (see recheckOutdated).
-const RULE_VERSION = 2;
+// 2: strict software titles (2026-11-30). 3: also companies with a 15+ person US tech team, engineering leads.
+const RULE_VERSION = 3;
 
 const SUPPORTED = new Set(['greenhouse', 'ashby', 'lever']);
 const UA = 'ProfilleAI-job-sync/1.0 (+https://www.profilleai.com)';
@@ -120,14 +121,15 @@ function judgeBoard({ platform, boardToken, name }, payload) {
  *   TRADE     civil/building/field work, medicine and guarding: never counts without a SOFTWARE term.
  */
 const SOFTWARE = /\b(software|developer|programmer|swe|sde|devops|devsecops|sre|site reliability|full[- ]?stack|back[- ]?end|front[- ]?end|ios|android|machine learning|ml|deep learning|llm|computer vision|nlp|data (?:scientist|science|engineer(?:ing)?|platform|architect)|analytics engineer|research (?:scientist|engineer)|applied scientist|quantitative (?:researcher|developer|engineer)|product manager|technical program manager|product designer|ux|ui\/ux|ui designer|solutions architect|software architect|cloud (?:architect|engineer|developer)|forward deployed|developer advocate|technical writer|servicenow|salesforce (?:developer|admin(?:istrator)?)|sysadmin|systems administrator|it (?:support|specialist|administrator|engineer|manager|operations)|cyber ?security|penetration tester|soc analyst)\b/i;
-const QUALIFIED = /\b(ai|platform|infrastructure|security|network|systems|linux|database|reliability|integration|automation|test|qa|firmware|embedded|robotics|autonomy|perception|motion planning|controls software|graphics|compiler|kernel|gpu|fpga|asic|silicon|verification|hardware|avionics software|web|mobile|support|sales|solutions|research|product|applications?|enterprise|security operations)\s+(?:\w+\s+)?(engineer|engineering|architect|analyst|scientist|researcher|developer)\b/i;
+const ENG_LEAD = /\b(engineering (?:manager|director|lead)|(?:director|head|vp|vice president) (?:of )?engineering)\b/i;
+const QUALIFIED = /\b(ai|platform|infrastructure|security|network|systems?|linux|database|reliability|integration|automation|test|qa|firmware|embedded|robotics|autonomy|perception|motion planning|controls software|graphics|compiler|kernel|gpu|fpga|asic|silicon|verification|hardware|avionics software|web|mobile|support|sales|solutions|research|product|applications?|enterprise|security operations)\s+(?:\w+\s+)?(engineer|engineering|architect|analyst|scientist|researcher|developer)\b/i;
 const TRADE = /\b(civil|structural|mechanical|electrical|geotechnical|environmental|transportation|roadway|bridge|traffic|water|wastewater|stormwater|construction|preconstruction|project engineer|field engineer|field service|building engineer|mep|hvac|plumbing|fire protection|surveyor|superintendent|estimator|manufacturing engineer|quality engineer|process engineer|chemical engineer|physician|nurse|clinical|therapist|security officer|security guard|guard|patrol|custodian|janitor|porter|maintenance technician|landscape|interior design)\b/i;
 
 /** A job title that is software, data, ML or IT work, for judging a whole company. */
 function isSoftwareTitle(title) {
   const t = String(title || '');
   if (SOFTWARE.test(t)) return true;
-  return QUALIFIED.test(t) && !TRADE.test(t);
+  return (QUALIFIED.test(t) || ENG_LEAD.test(t)) && !TRADE.test(t);
 }
 
 /** Tech counts under the strict rule: all jobs, and jobs in the US. */
@@ -139,12 +141,13 @@ function softwareCounts(platform, payload) {
 
 /*
  * A board belongs in a tech job search when it has real US tech hiring and tech is a real share of it (30%), or
- * when it simply hires a lot of tech (40+ US roles) and that is still a tenth of its US jobs. Vast, the space
- * station company, is the second case: 57 US software and systems roles among a mostly hardware board.
+ * when it has a real tech team (15+ US roles) that is still a tenth of its US jobs: The New York Times (16 tech
+ * roles in a mostly newsroom board), Trace3 (an IT consultancy), Vast (57 software and systems roles at a
+ * hardware company). Carvana (9 of 1,485, mostly drivers and mechanics) stays out.
  */
 const MIN_TECH_US = 5;
 const MIN_TECH_SHARE = 0.3;
-const BIG_TECH_US = 40;
+const BIG_TECH_US = 15;
 const BIG_TECH_SHARE = 0.1;
 function isTechCompany({ techUs, us }) {
   if (!us || techUs < MIN_TECH_US) return false;
@@ -273,11 +276,16 @@ async function validatePending({ limit = 30, pauseMs = 1000, fetchImpl = fetch, 
   return tally;
 }
 
-/** Candidates validated under an older rule wait to be checked again; they are not promoted on the old verdict. */
+/**
+ * Candidates whose verdict an older rule decided are checked again: validated ones are not promoted on the old
+ * verdict, and ones turned away as not tech (or switched off for it) get another look in case the rule changed.
+ * Verdicts that do not depend on the rule (gone, empty, agency, demo, no US jobs) stand.
+ */
 async function requeueOutdated() {
   await db().query(
     `UPDATE "BoardCandidates" SET status = 'pending', "updatedAt" = now()
-      WHERE status = 'validated' AND "ruleVersion" < $1`,
+      WHERE "ruleVersion" < $1
+        AND (status = 'validated' OR (status IN ('rejected', 'removed') AND reason = 'not_tech'))`,
     { bind: [RULE_VERSION] }
   );
 }
@@ -300,11 +308,12 @@ async function removeImportedBoard({ platform, boardToken }, reason) {
 
 /** Promotes the best validated candidates into ATSBoards while there is room under the cap. */
 /**
- * An existing board the import may switch back on: inactive only because the active-board cap retired it.
- * Boards turned off for a blocklisted company, by an admin, or for failing syncs stay off.
+ * An existing board the import may switch back on: inactive only because the active-board cap retired it, or
+ * because the import itself switched it off under an earlier rule that it now passes. Boards turned off for a
+ * blocklisted company, by an admin, or for failing syncs stay off.
  */
 function canReactivate(board) {
-  return !!board && !board.isActive && /over active board cap/i.test(board.syncError || '');
+  return !!board && !board.isActive && /over active board cap|^Removed by board import/i.test(board.syncError || '');
 }
 
 async function promoteValidated({ maxBoards, batch = 25 } = {}) {
