@@ -20,7 +20,9 @@ export const GoogleLogo = (props) => (
  * with the official "G" logo, regardless of the user's Google session state.
  * Uses the OAuth2 implicit flow and forwards the access token to onSuccess.
  */
-const GoogleAuthButton = forwardRef(({
+const HAS_GOOGLE_CLIENT_ID = Boolean(import.meta.env.VITE_GOOGLE_CLIENT_ID);
+
+const GoogleAuthButtonInner = forwardRef(({
   onSuccess,
   onError,
   loading = false,
@@ -89,6 +91,14 @@ const GoogleAuthButton = forwardRef(({
     </Button>
   );
 });
+
+GoogleAuthButtonInner.displayName = 'GoogleAuthButtonInner';
+
+// A build without the client id would make Google's script throw "Missing
+// required parameter client_id" and crash the whole page. Hide the button
+// instead; email sign-up keeps working.
+const GoogleAuthButton = forwardRef((props, ref) =>
+  HAS_GOOGLE_CLIENT_ID ? <GoogleAuthButtonInner ref={ref} {...props} /> : null);
 
 GoogleAuthButton.displayName = 'GoogleAuthButton';
 
