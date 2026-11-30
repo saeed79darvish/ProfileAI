@@ -11,7 +11,7 @@
 const OpenAI = require('openai');
 const sequelize = require('../config/database');
 const { expandLocationAliases } = require('../utils/locationMatch');
-const { buildJobSearchTsquery } = require('../utils/searchQuery');
+const { buildJobSearchTsquery, buildTitleBandQueries } = require('../utils/searchQuery');
 
 const EMBEDDING_MODEL = 'text-embedding-3-small';
 const EMBEDDING_DIMENSIONS = 512;
@@ -1578,12 +1578,29 @@ async function searchSimilarJobs(profileEmbedding, options = {}) {
     orderExpr = `${recommendedRankExpr} DESC, ${recencyOrderExpr}`;
   }
 
+  // A typed search orders by what the title says first, the same bands the
+  // guest list uses (routes/externalJobs.js): 2 the typed words together in the
+  // title, 1 all of them somewhere in it, 0 the rest of the widened matches.
+  // Profile fit then orders inside each band. Without it a signed-in "Frontend
+  // Engineer" search led with full-stack roles, because the filter now widens
+  // to them and they fit the profile as well. Not for 'recent', which stays
+  // strictly by date. The tsqueries hold only [a-z0-9] tokens and operators;
+  // quotes are escaped anyway.
+  const titleBands = search && sortMode !== 'recent' ? buildTitleBandQueries(search) : null;
+  const tsqLiteral = (q) => `'${String(q).replace(/'/g, "''")}'`;
+  const titleBandExpr = titleBands
+    ? `(CASE WHEN ej."searchTsvAB" @@ to_tsquery('english', ${tsqLiteral(titleBands.phrase)}) THEN 2
+             WHEN ej."searchTsvAB" @@ to_tsquery('english', ${tsqLiteral(titleBands.inTitle)}) THEN 1 ELSE 0 END)`
+    : null;
+  if (titleBandExpr) orderExpr = `ej._tband DESC, ${orderExpr}`;
+
   const query = `
     ${usesCandidateCte ? `${candidateCte},` : 'WITH'}
     scored AS (
       SELECT ${SELECT_COLS},
              ${orderingRelevanceExpr} AS _rel${levelFitExpr ? `,
-             ${levelFitExpr} AS _lvl` : ''}
+             ${levelFitExpr} AS _lvl` : ''}${titleBandExpr ? `,
+             ${titleBandExpr} AS _tband` : ''}
       ${scoredSource}
     )${bandExpr ? `,
     banded AS (
@@ -1592,7 +1609,7 @@ async function searchSimilarJobs(profileEmbedding, options = {}) {
     diversified AS (
       SELECT ej.*,
              ROW_NUMBER() OVER (
-               PARTITION BY ej._band, LOWER(COALESCE(ej.company, ''))
+               PARTITION BY ${titleBandExpr ? 'ej._tband, ' : ''}ej._band, LOWER(COALESCE(ej.company, ''))
                ORDER BY ${recencyOrderExpr}, ej.id DESC
              ) AS _company_slot
       FROM banded ej
