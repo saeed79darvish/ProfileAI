@@ -528,7 +528,7 @@ function AnswersEditor({ answers, onSave, onRewrite, busy }) {
               <Row $justify="space-between" $align="flex-start">
                 <span style={{ fontSize: 15, fontWeight: 600, flex: '1 1 320px', whiteSpace: 'pre-wrap' }}>
                   {isPlaceholder(a.answer) && isSensitiveQuestion(a.question)
-                    ? <em style={{ color: T.warn, fontWeight: 600 }}>Only you can answer this. Add your answer; we\u2019ll reuse it on future applications.</em>
+                    ? <em style={{ color: T.warn, fontWeight: 600 }}>Only you can answer this. Add your answer; we’ll reuse it on future applications.</em>
                     : isPlaceholder(a.answer)
                     ? <em style={{ color: T.warn, fontWeight: 600 }}>Not answered. Add it here or on your profile.</em>
                     : a.answer}

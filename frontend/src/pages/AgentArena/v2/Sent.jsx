@@ -19,6 +19,17 @@ const GROUPS = [
 const CHIP = {
   sent: ['good', 'Sent'], applying: ['info', 'Applying'], code: ['warn', 'Needs a code'], blocked: ['bad', 'Blocked'], unknown: ['warn', 'Check your email'],
 };
+// Sender labels are technical ("Error: Greenhouse (Puppeteer) needs 5 fields…").
+const shotLabel = (l) => {
+  const t = String(l || '');
+  if (/^error/i.test(t)) return /needs \d+ field/i.test(t) ? 'Paused here: needed your answers' : 'Stopped here';
+  if (/loaded/i.test(t)) return 'Form opened';
+  if (/filled/i.test(t)) return 'Form filled in';
+  if (/confirm/i.test(t)) return 'Confirmation';
+  if (/verification/i.test(t)) return 'Asked for an email code';
+  return t;
+};
+
 const TRACK = [
   ['applied', 'Applied'], ['interviewing', 'Interviewing'], ['offer', 'Offer'], ['hired', 'Hired'],
   ['rejected_by_company', 'Turned down by company'], ['withdrawn', 'I withdrew'],
@@ -178,7 +189,7 @@ function Receipt({ id, onChanged }) {
 
       {b === 'unknown' && (
         <Banner $tone="warn" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-          <span><strong>Did this reach {d.company}?</strong> Sending stopped before we could see their confirmation. Check your email ({d.company} or Greenhouse, Lever, Ashby usually send a \u201cthanks for applying\u201d within minutes). Sending again when it already went through would apply twice.</span>
+          <span><strong>Did this reach {d.company}?</strong> Sending stopped before we could see their confirmation. Check your email ({d.company} or Greenhouse, Lever, Ashby usually send a “thanks for applying” email within minutes). Sending again when it already went through would apply twice.</span>
           <Row $gap={8}>
             <Btn $kind="primary" disabled={!!busy} onClick={() => run('done', () => markApplied(id, { note: 'Confirmed by the candidate after an unconfirmed send' }), 'Marked as sent')}>Yes, it was sent</Btn>
             <Btn disabled={!!busy} onClick={() => run('retry', () => approveApplication(id), 'Sending again')}>No, send it again</Btn>
@@ -208,12 +219,12 @@ function Receipt({ id, onChanged }) {
 
       {shots.length > 0 && (
         <Col $gap={12}>
-          <H2 $size={16}>Proof from {d.company}'s site</H2>
+          <H2 $size={16}>{b === 'sent' ? `Proof from ${d.company}'s site` : `What ${d.company}'s form looked like`}</H2>
           <div style={{ display: 'grid', gap: 12, gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))' }}>
             {shots.map((x) => (
               <a key={x.url} href={x.url} target="_blank" rel="noopener noreferrer" style={{ textDecoration: 'none', color: T.ink }}>
                 <img src={x.url} alt={x.label || 'Screenshot'} style={{ width: '100%', height: 170, objectFit: 'cover', objectPosition: 'top', borderRadius: 12, border: `1px solid ${T.line}` }} />
-                <span style={{ fontSize: 13, color: T.ink3 }}>{x.label}</span>
+                <span style={{ fontSize: 13, color: T.ink3 }}>{shotLabel(x.label)}</span>
               </a>
             ))}
           </div>

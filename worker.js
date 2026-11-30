@@ -202,9 +202,16 @@ export default {
       // set `duplex: 'half'`, otherwise the body is silently dropped — this
       // was the cause of multipart/form-data uploads (resume, profile image)
       // arriving at the backend with no file payload and returning 500.
+      // The visitor's country, from Cloudflare, so the API can start the job
+      // board with jobs near them. Set here and never read from the browser's
+      // own headers: a client-supplied value is overwritten or removed.
+      const headers = new Headers(request.headers);
+      const country = request.cf && request.cf.country;
+      if (country && /^[A-Z]{2}$/.test(country)) headers.set('X-Visitor-Country', country);
+      else headers.delete('X-Visitor-Country');
       const init = {
         method: request.method,
-        headers: request.headers,
+        headers,
         body: hasBody ? request.body : undefined,
         redirect: 'manual',
       };

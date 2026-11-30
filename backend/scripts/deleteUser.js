@@ -34,7 +34,12 @@ const { sequelize, User } = require('../models');
       process.exit(0);
     }
 
-    await user.destroy();
+    // Two FKs to Users are NO ACTION and would block the delete.
+    await sequelize.transaction(async (t) => {
+      await sequelize.query('DELETE FROM "PasswordResets" WHERE "userId" = :id', { replacements: { id: user.id }, transaction: t });
+      await sequelize.query('UPDATE "AgentNegotiations" SET "humanIntervenedBy" = NULL WHERE "humanIntervenedBy" = :id', { replacements: { id: user.id }, transaction: t });
+      await user.destroy({ transaction: t });
+    });
     console.log(`Deleted user ${user.id} (${user.email}).`);
     process.exit(0);
   } catch (err) {

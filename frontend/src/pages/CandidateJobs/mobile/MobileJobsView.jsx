@@ -345,7 +345,7 @@ export default function MobileJobsView({
   searchQuery, onSearchChange,
   activeTab, onTab, counts,
   filters, onFilter, onApplyFilters, onResetFilters, countFor,
-  sortMode, onSort, suggestedRoles,
+  sortMode, onSort, suggestedRoles, scopeNote,
   jobs, loading, loadingMore, hasMore, onLoadMore, total,
   savedJobsList, applications, applicationsLoading, statusConfig,
   savedIds, appliedIds, onToggleSave, onOpen, onTailor,
@@ -560,6 +560,14 @@ export default function MobileJobsView({
                 <Pill key={role} type="button" onClick={() => onSearchChange(role)}>{role}</Pill>
               ))}
             </Quick>
+          )}
+          {scopeNote && (
+            <Note style={{ margin: '0 16px 6px', fontSize: 13.5 }}>
+              {scopeNote.text}{' '}
+              <button type="button" onClick={scopeNote.onAction} style={{ background: 'none', border: 'none', padding: 0, font: 'inherit', fontWeight: 600, color: '#4b4fc4' }}>
+                {scopeNote.action}
+              </button>
+            </Note>
           )}
           <ResultsRow>
             <span><strong>{Number(total || 0).toLocaleString()}</strong> jobs</span>

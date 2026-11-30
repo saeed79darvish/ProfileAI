@@ -188,6 +188,7 @@ import { useJobMatches, scoreJob } from '@/utils/jobMatchStore';
 import { matchTier, orderByMatch, matchLists } from '@/utils/jobMatchScore';
 import { hasReturningUser } from '@/utils/returningUser';
 import { setCoachReturn, jobReturnPath } from '@/utils/coachReturn';
+import VERIFIED_COMPANY_DOMAINS from './companyDomains.json';
 
 // Company name -> domain mapping for logo resolution
 const COMPANY_DOMAINS = {
@@ -281,20 +282,56 @@ const shortLocation = (location) => {
 // feed of whatever posted last. Each returns real results on the board.
 const SUGGESTED_ROLES = ['Software Engineer', 'Product Manager', 'Data Scientist', 'Designer', 'Marketing', 'Sales', 'Customer Success', 'Nurse'];
 
-const getCompanyLogoUrl = (companyName) => {
+// A company's website, only when we can back it up. Production has no Company
+// record linked to a job, and the old logo was a guess at "<name>.com": a real
+// but different site shows someone else's icon ("Clipboard" is not
+// clipboard.com), which is worse than no icon. In order of trust:
+//   1. COMPANY_DOMAINS, written by hand for well-known names
+//   2. VERIFIED_COMPANY_DOMAINS, built by backend/scripts/buildCompanyDomains.js
+//      from each company's own postings and a check of the site itself
+//   3. the posting's own careers domain, when it is not an ATS host and its
+//      name matches the company
+// Nothing else: the card draws an initial instead.
+const NOT_A_COMPANY_HOST = new Set([
+  'greenhouse.io', 'lever.co', 'ashbyhq.com', 'workable.com', 'smartrecruiters.com', 'myworkdayjobs.com',
+  'workday.com', 'icims.com', 'jobvite.com', 'bamboohr.com', 'recruitee.com', 'breezy.hr', 'teamtailor.com',
+  'rippling.com', 'linkedin.com', 'indeed.com', 'google.com', 'adzuna.com', 'remoteok.com', 'weworkremotely.com',
+  'theirstack.com', 'wellfound.com', 'notion.site', 'notion.so', 'careerpuck.com', 'dayforcehcm.com',
+  'paylocity.com', 'ultipro.com', 'paycomonline.net', 'applytojob.com',
+]);
+const alnum = (text) => String(text || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const registrableHost = (host) => {
+  const parts = String(host || '').toLowerCase().split(':')[0].split('.').filter(Boolean);
+  const n = parts.length;
+  if (n < 2) return parts.join('.');
+  if (n >= 3 && ['co', 'com', 'org', 'net', 'gov', 'ac'].includes(parts[n - 2]) && parts[n - 1].length === 2) return parts.slice(-3).join('.');
+  return parts.slice(-2).join('.');
+};
+const domainFromApplyUrl = (company, applyUrl) => {
+  const name = alnum(company);
+  if (!name || !applyUrl) return null;
+  try {
+    const domain = registrableHost(new URL(applyUrl).host);
+    const label = alnum(domain.split('.')[0]);
+    const tied = label === name || (name.length >= 4 && (label.includes(name) || (label.length >= 5 && name.includes(label))));
+    return tied && !NOT_A_COMPANY_HOST.has(domain) ? domain : null;
+  } catch {
+    return null;
+  }
+};
+const getCompanyLogoUrl = (companyName, applyUrl) => {
   if (!companyName) return null;
-  const key = companyName.toLowerCase().trim();
-  const domain = COMPANY_DOMAINS[key];
-  if (domain) return `https://icons.duckduckgo.com/ip3/${domain}.ico`;
-  const guess = key.replace(/[^a-z0-9]/g, '') + '.com';
-  return `https://icons.duckduckgo.com/ip3/${guess}.ico`;
+  const domain = COMPANY_DOMAINS[companyName.toLowerCase().trim()]
+    || VERIFIED_COMPANY_DOMAINS[alnum(companyName)]
+    || domainFromApplyUrl(companyName, applyUrl);
+  return domain ? `https://icons.duckduckgo.com/ip3/${domain}.ico` : null;
 };
 
-const CompanyLogo = ({ company, logoUrl: directLogoUrl, size = 48 }) => {
+const CompanyLogo = ({ company, logoUrl: directLogoUrl, applyUrl, size = 48 }) => {
   const [imgError, setImgError] = React.useState(false);
   const [tiny, setTiny] = React.useState(false);
   // Prefer direct logoUrl from companyInfo, fallback to Clearbit
-  const logoUrl = directLogoUrl || getCompanyLogoUrl(company);
+  const logoUrl = directLogoUrl || getCompanyLogoUrl(company, applyUrl);
   const hue = (company || '').charCodeAt(0) * 37 % 360;
 
   if (!imgError && logoUrl) {
@@ -538,6 +575,11 @@ const CandidateJobs = () => {
   // True once the Discover list has answered at least once, so the detail pane
   // can tell "still loading" from "loaded, and nothing to select".
   const [externalSettled, setExternalSettled] = useState(false);
+  // The unfiltered feed can be narrowed by country (the server reports when it
+  // was, as `defaultScope`). Everyone can widen it to every country.
+  const [defaultScope, setDefaultScope] = useState(null);
+  const [showAllCountries, setShowAllCountries] = useState(() => searchParams.get('scope') === 'all');
+  const scopeLabelRef = useRef('');
   // Separate spinner state for "Load more" so the existing list doesn't
   // disappear under the user when fetching the next page.
   const [loadingMoreExternal, setLoadingMoreExternal] = useState(false);
@@ -1049,6 +1091,7 @@ const CandidateJobs = () => {
         // stripped ?sort= from the URL and the page reverted to recommended on
         // the next load, i.e. the one choice a user could make did not stick.
         sort: sortMode && sortMode !== 'recommended' ? sortMode : '',
+        scope: showAllCountries ? 'all' : '',
       };
       for (const [k, v] of Object.entries(owned)) {
         if (v) next.set(k, String(v));
@@ -1062,7 +1105,7 @@ const CandidateJobs = () => {
     // drive the URL write.
     // sortMode belongs here too: without it, toggling the sort never reached
     // the address bar, so the choice was invisible to reloads and shared links.
-  }, [filters, debouncedSearch, sortMode, setSearchParams]);
+  }, [filters, debouncedSearch, sortMode, showAllCountries, setSearchParams]);
 
   // Debounce filter changes — toggling several chips in quick succession
   // coalesces into a single fetch. 250ms is enough to catch a "click chip A,
@@ -1109,6 +1152,7 @@ const CandidateJobs = () => {
     if (f.skills) params.skills = f.skills;
     if (f.startup) params.startup = 'true';
     if (f.hideStale) params.hideStale = 'true';
+    if (showAllCountries) params.scope = 'all';
     // The server fills in role + location from the profile unless we opt out.
     // We opt out once the user has dismissed personalization or cleared a
     // seeded filter themselves — otherwise the seed would come straight back
@@ -1173,6 +1217,11 @@ const CandidateJobs = () => {
       }
       setExternalJobsPagination(response.data.pagination || { total: 0, page: 1, pages: 1 });
       if (!append) setSearchRelaxed(response.data.searchRelaxed || null);
+      if (!append) {
+        const scope = response.data.defaultScope || null;
+        setDefaultScope(scope);
+        if (scope?.label) scopeLabelRef.current = scope.label;
+      }
 
       // Reflect the filters the SERVER applied from the candidate's profile.
       // These are real, active filters — the candidate has to be able to see
@@ -1308,7 +1357,7 @@ const CandidateJobs = () => {
         else { setExternalJobsLoading(false); setExternalSettled(true); }
       }
     }
-  }, [debouncedSearch, roleHint, debouncedFilters, isAuthenticated, sortMode]);
+  }, [debouncedSearch, roleHint, debouncedFilters, isAuthenticated, sortMode, showAllCountries]);
 
   useEffect(() => {
     if (activeTab !== 'external') return;
@@ -1916,6 +1965,13 @@ const CandidateJobs = () => {
   }, [activeTab, corpusTotal]);
 
   const hasActiveFilters = filters.locationType || filters.location || filters.datePosted || filters.experienceLevel || filters.company || filters.department || filters.employmentType || filters.salary || filters.skills || filters.startup;
+  // What the server narrowed the unfiltered feed to, and the way to widen it.
+  // Said out loud: a feed narrowed in silence reads as a smaller product.
+  const scopeNote = (!searchQuery && !hasActiveFilters && (defaultScope || (showAllCountries && scopeLabelRef.current)))
+    ? (defaultScope
+      ? { text: `Showing jobs in ${defaultScope.label}.`, action: 'Show all countries', onAction: () => setShowAllCountries(true) }
+      : { text: 'Showing jobs from every country.', action: `Only ${scopeLabelRef.current}`, onAction: () => setShowAllCountries(false) })
+    : null;
 
   const DATE_OPTIONS = [
     { value: 'day', label: 'Past 24 hours', shortLabel: '24h' },
@@ -2225,7 +2281,7 @@ const CandidateJobs = () => {
         {/* Header */}
         <div className="job-detail-header">
           <div className="job-detail-hero">
-            <CompanyLogo company={selectedJob.company} logoUrl={selectedJob.companyInfo?.logoUrl} size={56} />
+            <CompanyLogo company={selectedJob.company} logoUrl={selectedJob.companyInfo?.logoUrl} applyUrl={selectedJob.applyUrl} size={56} />
             <div className="job-detail-hero-info">
               <h2 className="job-detail-title">{selectedJob.title}</h2>
               <div className="job-detail-company-line">
@@ -2678,6 +2734,7 @@ const CandidateJobs = () => {
               sortMode={sortMode}
               onSort={setSortMode}
               suggestedRoles={!isAuthenticated && !searchQuery && !hasActiveFilters ? SUGGESTED_ROLES : null}
+              scopeNote={scopeNote}
               jobs={externalJobs}
               loading={externalJobsLoading}
               loadingMore={loadingMoreExternal}
@@ -2698,7 +2755,7 @@ const CandidateJobs = () => {
                 // InlineJobAITools mounts with the selected job first.
                 setTimeout(() => window.dispatchEvent(new CustomEvent('trigger-tailor-resume', { detail: { jobId: job.id } })), 500);
               }}
-              renderLogo={(job, size) => <CompanyLogo company={job.company} logoUrl={job.companyInfo?.logoUrl} size={size} />}
+              renderLogo={(job, size) => <CompanyLogo company={job.company} logoUrl={job.companyInfo?.logoUrl} applyUrl={job.applyUrl} size={size} />}
               sourceLabel={(src) => SOURCE_LABELS[src] || src}
             />
           ) : (
@@ -2762,6 +2819,14 @@ const CandidateJobs = () => {
                       {role}
                     </button>
                   ))}
+                </div>
+              )}
+              {scopeNote && (
+                <div style={{ marginTop: 8, fontSize: 12, color: '#667085' }}>
+                  {scopeNote.text}{' '}
+                  <button type="button" onClick={scopeNote.onAction} style={{ background: 'none', border: 'none', padding: 0, color: '#5B21B6', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
+                    {scopeNote.action}
+                  </button>
                 </div>
               )}
               {/* Auto-detected role hint — shown when we seeded the search
@@ -3060,7 +3125,7 @@ const CandidateJobs = () => {
                       onClick={() => app.job && handleJobClick(app.job)}
                       $selected={selectedJob?.id === app.job?.id}
                     >
-                      <CompanyLogo company={app.job?.company} size={40} />
+                      <CompanyLogo company={app.job?.company} applyUrl={app.job?.applyUrl} size={40} />
                       <JobInfo>
                         <JobTitle>{app.job?.title || 'Job'}</JobTitle>
                         <CompanyName>{app.job?.company || 'Company'}</CompanyName>
@@ -3340,7 +3405,7 @@ const CandidateJobs = () => {
                               $selected={selectedJob?.id === job.id}
                               $matchLevel={matchLevel}
                             >
-                              <CompanyLogo company={job.company} logoUrl={job.companyInfo?.logoUrl} size={40} />
+                              <CompanyLogo company={job.company} logoUrl={job.companyInfo?.logoUrl} applyUrl={job.applyUrl} size={40} />
                               <JobInfo>
                                 <JobTitle>{job.title}</JobTitle>
                                 {/* Desktop company name */}
@@ -3640,7 +3705,7 @@ const CandidateJobs = () => {
                     onClick={() => handleJobClick(job)}
                     $selected={selectedJob?.id === job.id}
                   >
-                    <CompanyLogo company={job.company} logoUrl={job.companyInfo?.logoUrl} size={40} />
+                    <CompanyLogo company={job.company} logoUrl={job.companyInfo?.logoUrl} applyUrl={job.applyUrl} size={40} />
                     <JobInfo>
                       <JobTitle>{job.title}</JobTitle>
                       <CompanyName>{job.company}</CompanyName>
@@ -3834,7 +3899,7 @@ const CandidateJobs = () => {
           similarJobs={getSimilarJobs}
           onOpenJob={(j) => handleJobClick({ ...j, _isExternal: true })}
           descriptionHtml={getDescriptionHtml(selectedJob)}
-          renderLogo={(job, size) => <CompanyLogo company={job.company} logoUrl={job.companyInfo?.logoUrl} size={size} />}
+          renderLogo={(job, size) => <CompanyLogo company={job.company} logoUrl={job.companyInfo?.logoUrl} applyUrl={job.applyUrl} size={size} />}
           sourceLabel={(src) => SOURCE_LABELS[src] || src}
         >
           {/* Hidden InlineJobAITools: Tailor and Cover letter run through it. */}
@@ -3860,7 +3925,7 @@ const CandidateJobs = () => {
           {/* Company Row */}
           {selectedJob && (
             <MobileDetailCompanyRow>
-              <CompanyLogo company={selectedJob.company} logoUrl={selectedJob.companyInfo?.logoUrl} size={44} />
+              <CompanyLogo company={selectedJob.company} logoUrl={selectedJob.companyInfo?.logoUrl} applyUrl={selectedJob.applyUrl} size={44} />
               <div className="company-info">
                 <div className="company-name">{selectedJob.company}</div>
                 <div className="company-meta">

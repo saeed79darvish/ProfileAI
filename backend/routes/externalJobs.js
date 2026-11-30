@@ -16,6 +16,7 @@ const { deriveRoleQuery } = require('../utils/roleQuery');
 const { resolveCandidateLevel, excludesEarlyCareer, notEarlyCareerSql } = require('../services/jobSeniorityFit');
 const { normalizeJobUrl } = require('../utils/jobUrl');
 const { truncateListDescriptions } = require('../utils/jobListPayload');
+const { defaultFeedScope, isDefaultFeedQuery, visitorCountry } = require('../utils/feedScope');
 const { locationTier } = require('../utils/jobLocationFit');
 const { profileFamily, familyFits } = require('../utils/roleFamily');
 const { attachMatches, matchForJob } = require('../services/jobMatchList');
@@ -190,6 +191,9 @@ function buildJobsListCacheKey(userId, q) {
     // identical (empty) query return DIFFERENT lists depending on whether the
     // server filled in their profile role/location, so it has to key the entry.
     sd: String(q.seed || '') === '0' ? '0' : '',
+    // The unfiltered feed is narrowed for a visitor in the US (utils/feedScope),
+    // so two visitors with the same empty query can get different lists.
+    vc: isDefaultFeedQuery(q) && q.scope !== 'all' ? String(q._vc || '') : '',
   };
   return `external_jobs:list:${Object.entries(norm).map(([k, v]) => `${k}=${v}`).join('|')}`;
 }
@@ -404,7 +408,8 @@ router.get('/', optionalAuth, async (req, res) => {
     // every successful sync via cache.invalidatePrefix('external_jobs:').
     // 90s is long enough to coalesce a "navigate away + back" flow,
     // short enough that fresh-paged users see new jobs quickly.
-    const cacheKey = buildJobsListCacheKey(req.user?.id || 'anon', req.query);
+    const country = visitorCountry(req);
+    const cacheKey = buildJobsListCacheKey(req.user?.id || 'anon', { ...req.query, _vc: country });
     stamp('cacheLookup');
     const cached = cache.get(cacheKey);
     if (cached) {
@@ -422,6 +427,7 @@ router.get('/', optionalAuth, async (req, res) => {
     // wrapper that reads it, so no exit path can reach the closure while the
     // binding is still in its temporal dead zone.
     const appliedSeeds = {};
+    let appliedDefaultScope = null;
 
     // Wrap res.json once so every successful exit path through this handler
     // populates the cache without us having to touch each return statement.
@@ -439,6 +445,11 @@ router.get('/', optionalAuth, async (req, res) => {
       // three `return res.json(...)` sites.
       if (payload && Array.isArray(payload.jobs) && Object.keys(appliedSeeds).length > 0) {
         payload.appliedSeeds = appliedSeeds;
+      }
+      // Say when the unfiltered feed was narrowed by country, so the page can
+      // show it (a feed narrowed in silence reads as a smaller product).
+      if (payload && Array.isArray(payload.jobs) && appliedDefaultScope) {
+        payload.defaultScope = appliedDefaultScope;
       }
       // Don't cache error envelopes — only well-formed list responses.
       if (payload && Array.isArray(payload.jobs)) {
@@ -1126,6 +1137,43 @@ router.get('/', optionalAuth, async (req, res) => {
 
     // --- Default: most recent ---
     const offset = (pageNum - 1) * limitNum;
+
+    // The unfiltered feed (no search, no filters, no profile to rank by) is
+    // narrowed to English titles and, for a US visitor, US places. The rules run
+    // in code over the newest postings, and the ordered ids are cached, because
+    // the same conditions as SQL regexes cost ~450ms a page (see utils/feedScope).
+    const feedScope = defaultFeedScope(req.query, country);
+    if (feedScope) {
+      const idsKey = `external_jobs:feedids:${feedScope.scope ? feedScope.scope.country : 'any'}`;
+      let ids = cache.get(idsKey);
+      if (!ids) {
+        const newest = await ExternalJob.findAll({
+          where,
+          replacements: whereReplacements,
+          attributes: ['id', 'title', 'location'],
+          order: [literal('"ExternalJob"."effectivePostedAt" DESC NULLS LAST')],
+          limit: parseInt(process.env.JOBS_DEFAULT_FEED_WINDOW || '4000', 10),
+          raw: true,
+        });
+        ids = newest.filter(feedScope.keep).map((r) => r.id);
+        cache.set(idsKey, ids, 2 * 60 * 1000);
+      }
+      stamp('feedIds');
+      const pageIds = ids.slice(offset, offset + limitNum);
+      const rows = pageIds.length === 0 ? [] : await ExternalJob.findAll({
+        where: { id: pageIds },
+        attributes: { exclude: ['descriptionHtml', 'descriptionStructured', 'metadata', 'embedding'] },
+        include: [{ model: Company, as: 'companyInfo', attributes: ['id', 'name', 'slug', 'domain', 'logoUrl', 'website', 'industry', 'employeeCount', 'employeeRange', 'fundingStage', 'headquarters', 'linkedinUrl'] }],
+      });
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      appliedDefaultScope = feedScope.scope;
+      stamp('feedPage');
+      return res.json({
+        jobs: pageIds.map((id) => byId.get(id)).filter(Boolean),
+        pagination: { total: ids.length, page: pageNum, pages: Math.ceil(ids.length / limitNum) },
+        ...(searchRelaxed && { searchRelaxed }),
+      });
+    }
 
     // A typed search without a profile to rank by (a guest, or a candidate who
     // has none yet) used to come back in pure date order, so "product manager"
