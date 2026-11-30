@@ -312,6 +312,9 @@ async function enqueueSubmissionForApplication(app, options = {}) {
   app.submissionError = null;
   // The user asked for this send, so it gets a fresh set of tries.
   app.submitAttempts = 0;
+  // Force a write even when nothing changed (Send again on a waiting
+  // application), so updatedAt moves and the screens stop calling it stalled.
+  app.changed('status', true);
   await app.save();
 
   // Always queue it. The sender (cron worker) takes it when it runs; if
