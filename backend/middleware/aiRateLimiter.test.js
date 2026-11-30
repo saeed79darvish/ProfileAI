@@ -15,6 +15,22 @@ const { AI_LIMITS, getLimits } = require('../config/aiLimits');
 let users = {};
 let profiles = {};
 let usage = [];
+let packs = [];
+let enumQueries = [];
+
+// The featureType ENUM straight from the model definition, so the test fails
+// if a CREDIT_PACKS feature is ever missing from it.
+const CREDIT_PACK_ENUM = (() => {
+  const src = require('fs').readFileSync(require.resolve('../models/CreditPack.js'), 'utf8');
+  const block = src.match(/featureType:\s*{\s*type:\s*DataTypes\.ENUM\(([\s\S]*?)\)/)[1];
+  return [...block.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
+})();
+const assertInEnum = (value) => {
+  enumQueries.push(value);
+  if (!CREDIT_PACK_ENUM.includes(value)) {
+    throw new Error(`invalid input value for enum "enum_CreditPacks_featureType": "${value}"`);
+  }
+};
 
 const matches = (row, where) => Object.entries(where).every(([k, v]) => {
   if (v && typeof v === 'object' && Op.gte in v) return row[k] >= v[Op.gte];
@@ -30,14 +46,24 @@ const fakeModels = {
     create: async (row) => { usage.push(row); return row; },
   },
   PromoRedemption: { findAll: async () => [] },
-  CreditPack: { findAll: async () => [], findOne: async () => null },
+  CreditPack: {
+    // The real column's ENUM values; Postgres rejects anything else.
+    rawAttributes: { featureType: { values: CREDIT_PACK_ENUM } },
+    findAll: async ({ where }) => {
+      assertInEnum(where.featureType);
+      return packs.filter((p) => p.userId === where.userId && p.featureType === where.featureType);
+    },
+    findOne: async ({ where }) => { assertInEnum(where.featureType); return null; },
+  },
 };
 
 const modelsPath = require.resolve('../models');
 require.cache[modelsPath] = { id: modelsPath, filename: modelsPath, loaded: true, exports: fakeModels };
 const limiterPath = require.resolve('./aiRateLimiter');
 delete require.cache[limiterPath];
-const { aiRateLimiter, getVoiceAllowance } = require('./aiRateLimiter');
+const {
+  aiRateLimiter, getVoiceAllowance, getUsageSummary, getAvailableCreditPackCredits, deductCreditPackCredit,
+} = require('./aiRateLimiter');
 
 const run = async (mw, userId) => {
   const req = { user: { id: userId } };
@@ -58,6 +84,8 @@ beforeEach(() => {
   users = {};
   profiles = {};
   usage = [];
+  packs = [];
+  enumQueries = [];
 });
 
 // ── Config matches the approved plan ────────────────────────────────────────
@@ -199,4 +227,37 @@ test('a voice reservation whose call is over counts for a typical call, not the 
   assert.equal(voiceMinutesCounted({ metadata: { minutes: 5 }, usedAt: ago(90) }, now), 5);
   // settled: exactly what was settled
   assert.equal(voiceMinutesCounted({ metadata: { minutes: 3, settled: true }, usedAt: ago(90) }, now), 3);
+});
+
+// ── Credit packs ────────────────────────────────────────────────────────────
+
+test('credit packs: every feature a pack sells is in the CreditPack enum', () => {
+  const { CREDIT_PACKS } = require('../config/aiLimits');
+  for (const pack of Object.values(CREDIT_PACKS)) {
+    for (const feature of Object.keys(pack.credits)) assert.ok(CREDIT_PACK_ENUM.includes(feature), feature);
+  }
+});
+
+test('credit packs: features outside the enum never hit the enum column', async () => {
+  const origError = console.error;
+  const errors = [];
+  console.error = (...args) => errors.push(args.join(' '));
+  try {
+    users.u1 = { id: 'u1', role: 'candidate', subscriptionTier: 'free' };
+    packs.push({ userId: 'u1', featureType: 'tailor_profile', creditsRemaining: 7 });
+
+    const summary = await getUsageSummary('u1', 'candidate', 'free');
+    assert.equal(summary.usage.tailor_profile.creditPackCredits, 7);
+    assert.equal(summary.usage.profile_coach.creditPackCredits, 0);
+    assert.equal(summary.usage.job_match.creditPackCredits, 0);
+    assert.ok(!summary.usage.profile_coach.error && !summary.usage.job_match.error);
+
+    assert.deepEqual(await getAvailableCreditPackCredits('u1', 'profile_coach'), { packs: [], totalCredits: 0 });
+    assert.equal(await deductCreditPackCredit('u1', 'job_match'), false);
+
+    assert.ok(enumQueries.every((v) => CREDIT_PACK_ENUM.includes(v)), enumQueries.join(','));
+    assert.deepEqual(errors.filter((e) => e.includes('invalid input value for enum')), []);
+  } finally {
+    console.error = origError;
+  }
 });

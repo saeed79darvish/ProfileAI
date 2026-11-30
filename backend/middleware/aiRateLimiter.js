@@ -61,9 +61,23 @@ const getActivePromoBonus = async (userId) => {
 };
 
 /**
+ * Whether a CreditPack row can exist for this feature type at all. The
+ * featureType column is a Postgres ENUM, so querying it with a value the enum
+ * lacks (profile_coach, job_match, ...) throws "invalid input value for enum"
+ * instead of returning nothing. Packs are only ever sold for features in
+ * CREDIT_PACKS, which are all in the enum, so anything else has no credits.
+ * If the model doesn't expose its enum values, fall back to querying.
+ */
+const canHaveCreditPack = (featureType) => {
+  const values = CreditPack.rawAttributes?.featureType?.values;
+  return !Array.isArray(values) || values.includes(featureType);
+};
+
+/**
  * Check if user has available credit pack credits for a feature
  */
 const getAvailableCreditPackCredits = async (userId, featureType) => {
+  if (!canHaveCreditPack(featureType)) return { packs: [], totalCredits: 0 };
   try {
     const packs = await CreditPack.findAll({
       where: {
@@ -87,6 +101,7 @@ const getAvailableCreditPackCredits = async (userId, featureType) => {
  * Deduct one credit from the user's credit packs (FIFO order)
  */
 const deductCreditPackCredit = async (userId, featureType) => {
+  if (!canHaveCreditPack(featureType)) return false;
   try {
     // Find the oldest pack with remaining credits
     const pack = await CreditPack.findOne({
