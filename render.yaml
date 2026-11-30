@@ -280,8 +280,9 @@ services:
       # The ApplyPilot sender needs Chrome.
       - key: PUPPETEER_SKIP_DOWNLOAD
         value: "false"
-      # Follows profilleai-api, so there is one switch for sending: set
-      # APPLYPILOT_AUTOSUBMIT on the API and this worker sends.
+      # Copied from profilleai-api on each Blueprint sync (every push to
+      # main). Render does NOT follow later dashboard edits on the API, so
+      # after flipping it there, set it here too and redeploy this worker.
       - key: APPLYPILOT_AUTOSUBMIT
         fromService:
           type: web
