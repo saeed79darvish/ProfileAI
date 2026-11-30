@@ -75,6 +75,16 @@ test('title bands accept spellings and engineer synonyms but not the stack words
   assert.equal(buildTitleBandQueries('nurse').inTitle, 'nurse:*A');
 });
 
+test('a frontend search also finds full-stack and web roles, and not the other way round', () => {
+  const tsq = buildJobSearchTsquery('Frontend Engineer');
+  // "web" from the title only: Amazon Web Services is a company, not a web role.
+  assert.match(tsq, /\| fullstack \| \(full & stack\) \| web:A\)/);
+  assert.match(tsq, /& \(engineer \| developer \| programmer\)$/);
+  assert.doesNotMatch(buildJobSearchTsquery('Full Stack Engineer'), /frontend|react|\bweb\b/);
+  // Ordering still puts frontend titles first.
+  assert.doesNotMatch(Object.values(buildTitleBandQueries('frontend engineer')).join(' '), /full|web/);
+});
+
 test('title bands are null when nothing usable was typed', () => {
   assert.equal(buildTitleBandQueries('a'), null);
   assert.equal(buildTitleBandQueries(''), null);

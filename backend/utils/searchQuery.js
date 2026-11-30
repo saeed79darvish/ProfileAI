@@ -62,12 +62,32 @@ function syn(...phrases) {
   return { triggers: toks, expand: toks };
 }
 
+// A group that also finds the extra phrases without being triggered by them: a
+// "Frontend Engineer" search finds full-stack roles, but a "Full Stack" search
+// does not turn into a frontend one.
+// A phrase ending in ":A" is matched in the posting's title only.
+function widen(group, ...phrases) {
+  const extra = phrases.map((p) => {
+    const titleOnly = p.endsWith(':A');
+    const toks = tokenizePhrase(titleOnly ? p.slice(0, -2) : p);
+    return titleOnly ? toks.map((t) => `${t}:A`) : toks;
+  }).filter((p) => p.length > 0);
+  return { triggers: group.triggers, expand: [...group.expand, ...extra] };
+}
+
 const CONCEPT_GROUPS = [
   // ── Software / Engineering ────────────────────────────────────────────────
   // "Frontend" is a concept, not just a word: most frontend roles are titled by
   // their stack/surface (React/UI/Angular/Vue). Expand to those so a "Frontend
-  // Engineer" search captures them. Excludes web/js/ts (too broad: web3, webrtc).
-  syn('frontend', 'front end', 'react', 'angular', 'vue', 'svelte', 'ui', 'user interface'),
+  // Engineer" search captures them. Excludes js/ts (Node backends).
+  // Most Bay Area companies hire frontend engineers as "Software Engineer, Full
+  // Stack" or "Software Engineer, Web": on 2026-11-30 a San Francisco "Frontend
+  // Engineer" search found 21 jobs, the newest ten days old, while 39 full-stack
+  // ones were posted that week. Expansion tokens match exactly, so "web" does
+  // not catch web3 or WebRTC; it reads the title only (weight A), or every
+  // engineer at Amazon Web Services would match.
+  widen(syn('frontend', 'front end', 'react', 'angular', 'vue', 'svelte', 'ui', 'user interface'),
+    'fullstack', 'full stack', 'web:A'),
   syn('backend', 'back end'),
   syn('fullstack', 'full stack'),
   syn('engineer', 'developer', 'programmer'),
