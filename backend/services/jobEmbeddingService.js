@@ -1336,8 +1336,26 @@ async function searchSimilarJobs(profileEmbedding, options = {}) {
   const agePenaltyExpr = AGE_PER_DAY > 0 && AGE_MAX > 0
     ? `LEAST(${AGE_MAX}, GREATEST(0.0, COALESCE(EXTRACT(EPOCH FROM (NOW() - ej."effectivePostedAt")) / 86400.0, 365.0) - ${AGE_FREE_DAYS}) * ${AGE_PER_DAY})`
     : '0';
+  // A typed search also weighs what the title says, the same bands the guest
+  // list uses (routes/externalJobs.js): 2 the typed words together in the
+  // title, 1 all of them somewhere in it, 0 the rest of the widened matches
+  // (a "Frontend Engineer" search also finds full-stack and web roles, which
+  // fit a frontend profile just as well). Each level is worth one rank band,
+  // so age still counts: a week-old "Frontend Engineer" beats a full-stack
+  // role posted today, a three-week-old one does not. Ordering by these bands
+  // outright (2026-11-30) filled the top of the list with three-week-old jobs
+  // and the feed read as stale. Not for 'recent', which stays strictly by date.
+  // The tsqueries hold only [a-z0-9] tokens and operators; quotes are escaped anyway.
+  const titleBands = search && sortMode !== 'recent' ? buildTitleBandQueries(search) : null;
+  const tsqLiteral = (q) => `'${String(q).replace(/'/g, "''")}'`;
+  const titleBandExpr = titleBands
+    ? `(CASE WHEN ej."searchTsvAB" @@ to_tsquery('english', ${tsqLiteral(titleBands.phrase)}) THEN 2
+             WHEN ej."searchTsvAB" @@ to_tsquery('english', ${tsqLiteral(titleBands.inTitle)}) THEN 1 ELSE 0 END)`
+    : null;
+  const TITLE_BAND_BONUS = Math.max(0, parseFloat(process.env.JOBS_TITLE_BAND_BONUS || '0.1') || 0);
+  const titleTermExpr = titleBandExpr ? ` + ${TITLE_BAND_BONUS} * ej._tband` : '';
   const bandExpr = BAND_WIDTH > 0
-    ? `FLOOR(GREATEST(0.0, ${REL_WEIGHT} * ej._rel${levelTermExpr} - ${ghostPenaltyExpr} - ${agePenaltyExpr}) / ${BAND_WIDTH})`
+    ? `FLOOR(GREATEST(0.0, ${REL_WEIGHT} * ej._rel${levelTermExpr}${titleTermExpr} - ${ghostPenaltyExpr} - ${agePenaltyExpr}) / ${BAND_WIDTH})`
     : null;
   // Materialised as `_band` in the scored CTE so the ORDER BY and the company
   // interleave below can both reference it without recomputing the cosine.
@@ -1578,21 +1596,8 @@ async function searchSimilarJobs(profileEmbedding, options = {}) {
     orderExpr = `${recommendedRankExpr} DESC, ${recencyOrderExpr}`;
   }
 
-  // A typed search orders by what the title says first, the same bands the
-  // guest list uses (routes/externalJobs.js): 2 the typed words together in the
-  // title, 1 all of them somewhere in it, 0 the rest of the widened matches.
-  // Profile fit then orders inside each band. Without it a signed-in "Frontend
-  // Engineer" search led with full-stack roles, because the filter now widens
-  // to them and they fit the profile as well. Not for 'recent', which stays
-  // strictly by date. The tsqueries hold only [a-z0-9] tokens and operators;
-  // quotes are escaped anyway.
-  const titleBands = search && sortMode !== 'recent' ? buildTitleBandQueries(search) : null;
-  const tsqLiteral = (q) => `'${String(q).replace(/'/g, "''")}'`;
-  const titleBandExpr = titleBands
-    ? `(CASE WHEN ej."searchTsvAB" @@ to_tsquery('english', ${tsqLiteral(titleBands.phrase)}) THEN 2
-             WHEN ej."searchTsvAB" @@ to_tsquery('english', ${tsqLiteral(titleBands.inTitle)}) THEN 1 ELSE 0 END)`
-    : null;
-  if (titleBandExpr) orderExpr = `ej._tband DESC, ${orderExpr}`;
+  // 'match' is pure relevance with no age term, so there the title decides first.
+  if (titleBandExpr && (sortMode === 'match' || !bandedRankExpr)) orderExpr = `ej._tband DESC, ${orderExpr}`;
 
   const query = `
     ${usesCandidateCte ? `${candidateCte},` : 'WITH'}
@@ -1609,7 +1614,7 @@ async function searchSimilarJobs(profileEmbedding, options = {}) {
     diversified AS (
       SELECT ej.*,
              ROW_NUMBER() OVER (
-               PARTITION BY ${titleBandExpr ? 'ej._tband, ' : ''}ej._band, LOWER(COALESCE(ej.company, ''))
+               PARTITION BY ej._band, LOWER(COALESCE(ej.company, ''))
                ORDER BY ${recencyOrderExpr}, ej.id DESC
              ) AS _company_slot
       FROM banded ej

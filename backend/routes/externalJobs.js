@@ -1190,9 +1190,15 @@ router.get('/', optionalAuth, async (req, res) => {
       whereReplacements.titlePhraseTsq = titleBands.phrase;
       whereReplacements.titleAllTsq = titleBands.inTitle;
     }
+    // A band is worth about five days of age past the first week (the same
+    // trade the signed-in ranking makes, see jobEmbeddingService): a week-old
+    // "Frontend Engineer" still leads today's full-stack role, a three-week-old
+    // one no longer does. Ordering by band outright put three-week-old jobs on
+    // top and the list read as stale.
     const listOrder = titleBands
       ? [
-        literal(`(CASE WHEN "ExternalJob"."searchTsvAB" @@ to_tsquery('english', :titlePhraseTsq) THEN 2 WHEN "ExternalJob"."searchTsvAB" @@ to_tsquery('english', :titleAllTsq) THEN 1 ELSE 0 END) DESC`),
+        literal(`FLOOR((CASE WHEN "ExternalJob"."searchTsvAB" @@ to_tsquery('english', :titlePhraseTsq) THEN 2 WHEN "ExternalJob"."searchTsvAB" @@ to_tsquery('english', :titleAllTsq) THEN 1 ELSE 0 END)
+          - LEAST(3.0, GREATEST(0.0, COALESCE(EXTRACT(EPOCH FROM (NOW() - "ExternalJob"."effectivePostedAt")) / 86400.0, 365.0) - 7.0) / 5.0)) DESC`),
         literal('"ExternalJob"."effectivePostedAt" DESC NULLS LAST'),
       ]
       : [literal('"ExternalJob"."effectivePostedAt" DESC NULLS LAST')];
