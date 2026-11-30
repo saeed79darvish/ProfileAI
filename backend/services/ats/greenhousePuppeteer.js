@@ -863,7 +863,10 @@ async function submit(ctx) {
           return;
         }
         if (!String(el.value || '').trim()) {
-          const lbl = (el.labels?.[0]?.textContent || '').trim();
+          const box = el.closest('fieldset, .field, [class*="question" i], [class*="field" i]');
+          const lbl = (el.labels?.[0]?.textContent
+            || box?.querySelector('legend, label')?.textContent
+            || el.getAttribute('aria-label') || '').trim();
           out.push({ name: el.name || el.id, label: lbl.slice(0, 80) });
         }
       });
@@ -890,6 +893,14 @@ async function submit(ctx) {
     });
     if (process.env.APPLYPILOT_DEBUG) {
       console.log('[DEBUG] Pre-flight missing required fields:', JSON.stringify(missing));
+    }
+    // Fill blank labels from the company's own question list (fetched at
+    // prep) so the user is never asked an empty question.
+    const scanned = Array.isArray(app?.formFieldsScanned) ? app.formFieldsScanned : [];
+    for (const m of missing) {
+      if (m.label) continue;
+      const hit = scanned.find((q) => q && q.fieldId && m.name && String(m.name).startsWith(String(q.fieldId).replace(/\[\]$/, '')));
+      m.label = hit?.question || 'A required question on the form';
     }
     if (!dryRun && missing.length) {
       const err = new Error(

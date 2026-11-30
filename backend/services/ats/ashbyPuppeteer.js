@@ -489,11 +489,16 @@ async function submit(ctx) {
       throw err;
     }
 
+    const navP = page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => null);
+    await submitEl.evaluate((n) => n.scrollIntoView({ block: 'center' })).catch(() => {});
+    try {
+      await submitEl.click();
+    } catch (_) {
+      const ok = await submitEl.evaluate((n) => { if (n.disabled) return false; n.click(); return true; }).catch(() => false);
+      if (!ok) throw new Error("Ashby's submit button couldn't be pressed. Nothing was sent.");
+    }
     markSubmitClicked(ctx);
-    await Promise.all([
-      page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => null),
-      submitEl.click(),
-    ]);
+    await navP;
 
     // Give the React confirmation component time to render
     await new Promise((r) => setTimeout(r, 3_000));

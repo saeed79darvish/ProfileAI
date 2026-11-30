@@ -268,7 +268,14 @@ function answerReferralSource(fields) {
   const remaining = [];
   for (const f of fields) {
     const opts = Array.isArray(f.options) ? f.options.map((o) => (typeof o === 'string' ? o : (o?.label ?? o?.value))).filter(Boolean) : [];
-    if (!REFERRAL_LABEL_RE.test(String(f.label || '')) || !opts.length) { remaining.push(f); continue; }
+    if (!REFERRAL_LABEL_RE.test(String(f.label || ''))) { remaining.push(f); continue; }
+    // Dropdowns that load their options only when opened arrive here with
+    // none: "Other" exists on nearly every such list; a text box gets a
+    // plain answer. Never worth pausing a send over.
+    if (!opts.length) {
+      mapped[f.name || f.id] = isSelectField(f) ? 'Other' : 'Online job board';
+      continue;
+    }
     let pick = null;
     for (const re of REFERRAL_PREFS) { pick = opts.find((o) => re.test(String(o))); if (pick) break; }
     if (!pick) { remaining.push(f); continue; }
@@ -286,6 +293,47 @@ function isPlaceholderAnswer(v) {
 }
 function usableDrafts(formAnswers) {
   return (Array.isArray(formAnswers) ? formAnswers : []).filter((a) => a && !isPlaceholderAnswer(a.answer));
+}
+
+// Long free-text answers often come back with raw line breaks or quotes
+// inside JSON strings, which JSON.parse rejects; a bare parse turned a
+// full reply into "no answers" and paused the send. Try, in order: plain
+// parse, the same with control characters escaped inside strings, then
+// pull each mapping out one by one.
+function escapeControlCharsInStrings(text) {
+  let out = '';
+  let inStr = false;
+  let esc = false;
+  for (const ch of text) {
+    if (inStr) {
+      if (esc) { out += ch; esc = false; continue; }
+      if (ch === '\\') { out += ch; esc = true; continue; }
+      if (ch === '"') { inStr = false; out += ch; continue; }
+      if (ch === '\n') { out += '\\n'; continue; }
+      if (ch === '\r') { out += '\\r'; continue; }
+      if (ch === '\t') { out += '\\t'; continue; }
+      out += ch;
+    } else {
+      if (ch === '"') inStr = true;
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function parseMappings(raw) {
+  const slice = String(raw || '').replace(/```(?:json)?/gi, '').match(/\{[\s\S]*\}/)?.[0] || String(raw || '');
+  const first = safeParseJSON(slice, null);
+  if (first && Array.isArray(first.mappings) && first.mappings.length) return first;
+  const second = safeParseJSON(escapeControlCharsInStrings(slice), null);
+  if (second && Array.isArray(second.mappings) && second.mappings.length) return second;
+  // Last resort: each {"fieldName": ..., "answer": ..., ...} object alone.
+  const mappings = [];
+  const objs = escapeControlCharsInStrings(slice).match(/\{[^{}]*"fieldName"[^{}]*\}/g) || [];
+  for (const o of objs) {
+    try { mappings.push(JSON.parse(o)); } catch (_) { /* skip the broken one */ }
+  }
+  return { mappings };
 }
 
 async function llmMatchFields(fields, { app, profile, user, memory = [], demographics = {}, job = null }) {
@@ -482,8 +530,10 @@ Return JSON:
     temperature: 0.3,
   });
   const raw = res.choices[0].message.content.trim();
-  const jsonSlice = raw.match(/\{[\s\S]*\}/)?.[0] || raw;
-  const parsed = safeParseJSON(jsonSlice, { mappings: [] });
+  const parsed = parseMappings(raw);
+  if (!parsed.mappings.length) {
+    console.warn(`[mapFields] AI reply had no readable mappings (${raw.length} chars) for ${fields.length} field(s)`);
+  }
 
   const mapped = {};
   const lowConfidence = [];
@@ -596,4 +646,4 @@ async function mapFormFields({ app, fields, profile, user, memory, demographics,
   };
 }
 
-module.exports = { mapFormFields, fillIdentityFields, applyConsentHeuristic, coerceAnswerToOption };
+module.exports = { mapFormFields, fillIdentityFields, applyConsentHeuristic, coerceAnswerToOption, parseMappings };

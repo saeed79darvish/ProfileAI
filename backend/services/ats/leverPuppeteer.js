@@ -196,6 +196,39 @@ async function fillField(page, name, value, fieldMeta) {
   return true;
 }
 
+/** Wait (up to 40s) until Lever has finished uploading and reading the resume. */
+async function waitForResumeReady(page) {
+  const deadline = Date.now() + 40_000;
+  while (Date.now() < deadline) {
+    const busy = await page.evaluate(() => /uploading|parsing resume|analyzing|processing/i.test(
+      Array.from(document.querySelectorAll('.resume-upload-label, .application-question, .upload-file-overlay, form'))
+        .slice(0, 3).map((n) => n.innerText || '').join(' '),
+    )).catch(() => false);
+    if (!busy) return;
+    await new Promise((r) => setTimeout(r, 1_000));
+  }
+}
+
+/**
+ * Click submit. A click Chrome refuses ("not clickable") never reached the
+ * form, so it is retried with a DOM click; only a click that went through
+ * marks the send as past the point of no return.
+ */
+async function clickSubmit(page, el, ctx, provider) {
+  await el.evaluate((n) => n.scrollIntoView({ block: 'center' })).catch(() => {});
+  await new Promise((r) => setTimeout(r, 400));
+  try {
+    await el.click();
+  } catch (_) {
+    const ok = await el.evaluate((n) => { if (n.disabled) return false; n.click(); return true; }).catch(() => false);
+    if (!ok) {
+      const err = new Error(`${provider}'s submit button couldn't be pressed. Nothing was sent.`);
+      throw err;
+    }
+  }
+  markSubmitClicked(ctx);
+}
+
 async function findSubmitElement(page) {
   const selectors = [
     'form button[type="submit"]',
@@ -282,6 +315,16 @@ async function submit(ctx) {
       throw err;
     }
 
+    // Resume first: Lever parses it and autofills the form, so uploading
+    // after our answers would overwrite them, and submit stays blocked
+    // while it is still "Parsing resume".
+    const fileInput = await page.$('form input[type="file"][name*="resume" i]')
+      || await page.$('form input[type="file"]');
+    if (fileInput) {
+      await fileInput.uploadFile(resumeFile);
+      await waitForResumeReady(page);
+    }
+
     const fieldByName = new Map(fields.map((f) => [f.name || f.id, f]));
     for (const [name, value] of Object.entries(mapped.values || {})) {
       try {
@@ -289,13 +332,6 @@ async function submit(ctx) {
       } catch (e) {
         console.warn(`[leverPuppeteer] fill failed for ${name}: ${e.message}`);
       }
-    }
-
-    const fileInput = await page.$('form input[type="file"][name*="resume" i]')
-      || await page.$('form input[type="file"]');
-    if (fileInput) {
-      await fileInput.uploadFile(resumeFile);
-      await new Promise((r) => setTimeout(r, 900));
     }
 
     screenshots.push(await captureStep(page, {
@@ -336,11 +372,10 @@ async function submit(ctx) {
       throw err;
     }
 
-    markSubmitClicked(ctx);
-    await Promise.all([
-      page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => null),
-      submitEl.click(),
-    ]);
+    await waitForResumeReady(page);
+    const navP = page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => null);
+    await clickSubmit(page, submitEl, ctx, 'Lever');
+    await navP;
     await new Promise((r) => setTimeout(r, 2_000));
 
     const url = page.url();
