@@ -534,9 +534,13 @@ if (require.main === module) {
     const { sequelize } = require('../models');
     await sequelize.authenticate();
     console.log('[submitWorker] standalone · DB connected');
-    await recoverStuckSends().catch((err) => console.warn('[submitWorker] stuck-send sweep failed:', err.message));
-    setInterval(() => { recoverStuckSends().catch(() => {}); }, 5 * 60 * 1000).unref();
-    await mountSubmitWorker();
+    // Respect the switch even here, so a leftover standalone service
+    // can't become a second sender next to the cron worker's.
+    if (!require('../config/featureFlags').applyPilotAutoSubmit) {
+      console.log('[submitWorker] APPLYPILOT_AUTOSUBMIT is not true; staying idle');
+    } else {
+      await startSender();
+    }
 
     const stop = async () => {
       console.log('[submitWorker] shutting down…');
@@ -552,4 +556,16 @@ if (require.main === module) {
   });
 }
 
-module.exports = { mountSubmitWorker, handleJob, recoverStuckSends };
+/**
+ * Start the sender in a background process (the cron worker in
+ * production, or `npm run worker` on its own): recover interrupted sends,
+ * keep sweeping for stuck ones, then take approved applications off the
+ * queue one at a time. Never call this from the API web service.
+ */
+async function startSender() {
+  await recoverStuckSends().catch((err) => console.warn('[submitWorker] stuck-send sweep failed:', err.message));
+  setInterval(() => { recoverStuckSends().catch(() => {}); }, 5 * 60 * 1000).unref();
+  return mountSubmitWorker();
+}
+
+module.exports = { mountSubmitWorker, handleJob, recoverStuckSends, startSender };

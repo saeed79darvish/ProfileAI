@@ -150,6 +150,18 @@ if (require.main === module) {
   const { startSweeps } = require('./sweepWorker');
   startSweeps();
 
+  // ApplyPilot sender (Chrome fills and submits approved applications).
+  // It lives here, not in the API: inside the 512MB API a single send ran
+  // out of memory and took production down (2026-11-23). This worker has
+  // its own memory, and the sender runs one application at a time.
+  if (require('../config/featureFlags').applyPilotAutoSubmit) {
+    require('./submitWorker').startSender()
+      .then(() => console.log('[Cron:worker] \u2713 ApplyPilot sender running'))
+      .catch((err) => console.error('[Cron:worker] ApplyPilot sender failed to start:', err?.message || err));
+  } else {
+    console.log('[Cron:worker] ApplyPilot sender off (APPLYPILOT_AUTOSUBMIT is not true)');
+  }
+
   const shutdown = (sig) => {
     console.log(`[Cron:worker] Received ${sig}, exiting.`);
     process.exit(0);

@@ -980,7 +980,7 @@ const startServer = async () => {
         const featureFlags = require('./config/featureFlags');
         // The sender runs Chrome. Inside the API it exhausted memory and
         // took production down (2026-11-23), so it runs as its own
-        // service (profileai-submit-worker) and only mounts here when
+        // process (profileai-cron-worker) and only mounts here when
         // APPLYPILOT_SUBMIT_INLINE=true is set on purpose (local dev).
         if (featureFlags.applyPilotAutoSubmit && process.env.APPLYPILOT_SUBMIT_INLINE === 'true') {
           const { mountSubmitWorker } = require('./workers/submitWorker');
@@ -988,7 +988,7 @@ const startServer = async () => {
             console.error('[submitWorker] mount failed:', err?.message || err);
           });
         } else {
-          console.log('[submitWorker] not running in the API (runs as profileai-submit-worker)');
+          console.log('[submitWorker] not running in the API (runs in profileai-cron-worker)');
         }
         // Cheap DB sweep, safe in the API: sends left in "submitting" by a
         // crash become "outcome unknown" instead of hanging forever.
