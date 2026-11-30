@@ -1016,10 +1016,18 @@ const startServer = async () => {
             try {
               const { ApplyPilotApplication } = require('./models');
               const service = require('./services/applyPilotService');
-              const stranded = await ApplyPilotApplication.findAll({
-                where: { status: 'pending' },
-                attributes: ['id'],
-              });
+              // Only for users whose ApplyPilot is running: prep spends AI
+              // (resume, cover letter, answers), and a paused or switched-off
+              // ApplyPilot must not spend anything on a deploy.
+              const { ApplyPilotConfig } = require('./models');
+              const running = await ApplyPilotConfig.findAll({ where: { state: 'running' }, attributes: ['userId'] });
+              const runningIds = running.map((c) => c.userId);
+              const stranded = runningIds.length
+                ? await ApplyPilotApplication.findAll({
+                  where: { status: 'pending', userId: runningIds },
+                  attributes: ['id'],
+                })
+                : [];
               if (stranded.length) {
                 await Promise.all(
                   stranded.map((a) => service.enqueuePrep(a.id, { autoSubmitOnReady: false })),

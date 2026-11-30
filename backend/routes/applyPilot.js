@@ -1095,7 +1095,7 @@ router.post('/applications', async (req, res) => {
 
     // Kick off prep via the queue — errors are retried with backoff and
     // eventually surface as needs_attention with a notification.
-    await service.enqueuePrep(app.id, { autoSubmitOnReady: true });
+    await service.enqueuePrep(app.id, { autoSubmitOnReady: true, userRequested: true });
 
     return res.status(201).json({ ok: true, application: serializeQueueRow(app) });
   } catch (err) {
@@ -2054,7 +2054,7 @@ async function handleRequestEdit(req, res) {
     // through. The worker handles retries + notifications.
     app.status = 'preparing';
     await app.save();
-    await service.enqueuePrep(app.id);
+    await service.enqueuePrep(app.id, { userRequested: true });
     return res.json({ ok: true, status: app.status, section, instruction });
   } catch (err) {
     console.error('[applypilot] request-edit:', err);
@@ -2105,7 +2105,7 @@ router.post('/applications/:appId/resolve', async (req, res) => {
     if (needsPrep) {
       await app.save(); // persist the resolution audit trail
       // Queue a fresh prep attempt; worker handles retry + needs_attention.
-      await service.enqueuePrep(app.id);
+      await service.enqueuePrep(app.id, { userRequested: true });
       return res.json({ ok: true, status: 'preparing', queued: true, reprep: true });
     }
 

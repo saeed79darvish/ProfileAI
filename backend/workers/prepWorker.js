@@ -84,6 +84,13 @@ async function handleJob(job) {
   // clear reason. The user can acknowledge or extend dailyLimit before
   // re-prep is allowed.
   const cfg = await ApplyPilotConfig.findOne({ where: { userId: app.userId } });
+  // Background prep (scout, startup re-queue, jobs left in the queue) only
+  // runs while this user's ApplyPilot is running: it spends AI. A paused or
+  // switched-off ApplyPilot spends nothing. A user's own click still works.
+  if (!job.data?.userRequested && cfg?.state !== 'running') {
+    console.log(`[prepWorker] skipping appId=${appId}: ApplyPilot is not running for this user`);
+    return;
+  }
   const dailyLimit = (cfg?.criteria?.dailyLimit ?? DEFAULT_DAILY_LIMIT) + DAILY_PREP_BUFFER;
   const dayAgo = new Date(Date.now() - 24 * 3600 * 1000);
   const preppedRecently = await ApplyPilotApplication.count({

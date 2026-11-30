@@ -897,7 +897,7 @@ async function enqueuePrep(appId, opts = {}) {
   const { enqueue, QUEUES } = require('../lib/queue');
   return enqueue(
     QUEUES.PREP,
-    { appId, autoSubmitOnReady: !!opts.autoSubmitOnReady },
+    { appId, autoSubmitOnReady: !!opts.autoSubmitOnReady, userRequested: !!opts.userRequested },
     { singletonKey: `prep:${appId}` },
   );
 }
