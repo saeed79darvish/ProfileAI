@@ -7,7 +7,8 @@
  * apart means a list of thousands of boards never lands on the sync all at once.
  *
  * status: pending (not checked yet), validated (checked, waiting for room), added (now an ATSBoard),
- *         exists (we already had it), rejected (gone, empty, agency, demo, or no US jobs; see reason).
+ *         exists (we already had it), rejected (gone, empty, agency, demo, no US jobs or not a tech company;
+ *         see reason), removed (was added, then failed a stricter rule and was switched off).
  *
  * Idempotent; safe to run on every boot and from the cron worker.
  * Run: node scripts/migrations/ensureBoardCandidatesTable.js
@@ -37,6 +38,9 @@ async function up() {
       UNIQUE (platform, "boardToken")
     )
   `);
+  // Which version of the import's rule judged the row (services/boardImport.js RULE_VERSION). Rows from before
+  // the column existed were judged by rule 1.
+  await sequelize.query(`ALTER TABLE "BoardCandidates" ADD COLUMN IF NOT EXISTS "ruleVersion" integer NOT NULL DEFAULT 1`);
   await sequelize.query(`CREATE INDEX IF NOT EXISTS "BoardCandidates_status_score" ON "BoardCandidates" (status, score DESC NULLS LAST)`);
   await sequelize.query(`CREATE INDEX IF NOT EXISTS "BoardCandidates_status_size" ON "BoardCandidates" (status, "sizeHint" DESC)`);
 }

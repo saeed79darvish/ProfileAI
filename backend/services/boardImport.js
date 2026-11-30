@@ -16,7 +16,11 @@
 
 const fs = require('fs');
 const path = require('path');
-const { PLATFORMS, cleanSlug, techCounts, isUs, isDemoSlug, isAgencyName, displayName, jobsOf } = require('./boardHarvest');
+const { PLATFORMS, cleanSlug, isUs, isDemoSlug, isAgencyName, displayName, jobsOf } = require('./boardHarvest');
+
+// Bumped whenever judgeBoard's rule changes: candidates judged under an older rule are checked again, and boards
+// the import added that fail the new rule are switched off (see recheckOutdated).
+const RULE_VERSION = 2;
 
 const SUPPORTED = new Set(['greenhouse', 'ashby', 'lever']);
 const UA = 'ProfilleAI-job-sync/1.0 (+https://www.profilleai.com)';
@@ -90,15 +94,62 @@ function judgeBoard({ platform, boardToken, name }, payload) {
   const valid = platform === 'lever' ? Array.isArray(payload) : Boolean(payload && Array.isArray(payload.jobs));
   if (!valid) return { status: 'rejected', reason: 'not_a_board' };
   if (!jobs.length) return { status: 'rejected', reason: 'empty' };
-  const counts = techCounts(platform, payload);
+  const counts = softwareCounts(platform, payload);
   const us = jobs.filter((j) => isUs(j.location)).length;
   const feedName = nameFromFeed(platform, payload) || name;
-  if (isDemoSlug(boardToken)) return { status: 'rejected', reason: 'demo', jobs: jobs.length, us, tech: counts.tech, techUs: counts.techUs };
-  if (isAgencyName(feedName) || isAgencyName(boardToken)) return { status: 'rejected', reason: 'agency', jobs: jobs.length, us, tech: counts.tech, techUs: counts.techUs };
-  if (isReposter(feedName) || isReposter(boardToken)) return { status: 'rejected', reason: 'reposter', jobs: jobs.length, us, tech: counts.tech, techUs: counts.techUs };
-  if (us === 0) return { status: 'rejected', reason: 'no_us', jobs: jobs.length, us, tech: counts.tech, techUs: counts.techUs };
-  const score = Math.min(counts.techUs, 1000) * 10 + Math.min(us, 100);
-  return { status: 'validated', name: feedName || displayName(boardToken), jobs: jobs.length, us, tech: counts.tech, techUs: counts.techUs, score };
+  const facts = { jobs: jobs.length, us, tech: counts.tech, techUs: counts.techUs, ruleVersion: RULE_VERSION };
+  if (isDemoSlug(boardToken)) return { status: 'rejected', reason: 'demo', ...facts };
+  if (isAgencyName(feedName) || isAgencyName(boardToken)) return { status: 'rejected', reason: 'agency', ...facts };
+  if (isReposter(feedName) || isReposter(boardToken)) return { status: 'rejected', reason: 'reposter', ...facts };
+  if (us === 0) return { status: 'rejected', reason: 'no_us', ...facts };
+  if (!isTechCompany({ techUs: counts.techUs, us })) return { status: 'rejected', reason: 'not_tech', ...facts };
+  // US tech jobs decide the order; the tech share breaks ties between boards of similar size.
+  const score = Math.min(counts.techUs, 1000) * 10 + Math.round(100 * Math.min(1, counts.techUs / us));
+  return { status: 'validated', name: feedName || displayName(boardToken), ...facts, score };
+}
+
+/*
+ * What counts as a tech job when deciding whether a whole company belongs in a tech job search. Stricter than
+ * boardHarvest's isTechTitle (built for boards already known to be tech companies): a bare "engineer",
+ * "architect", "security" or "AI" says nothing about software at a construction, engineering-services or guard
+ * company, where "Project Engineer", "Architect" and "Security Officer" are the core trades. Sampled 2026-11-30
+ * from the first boards the import added (Holder, Benesch, Atwell, DLR, Marksman, Lincoln Property...).
+ *
+ *   SOFTWARE  unambiguous software, data, ML and IT work: counts on its own.
+ *   QUALIFIED a tech qualifier in front of engineer/architect/analyst: counts unless the title names a trade.
+ *   TRADE     civil/building/field work, medicine and guarding: never counts without a SOFTWARE term.
+ */
+const SOFTWARE = /\b(software|developer|programmer|swe|sde|devops|devsecops|sre|site reliability|full[- ]?stack|back[- ]?end|front[- ]?end|ios|android|machine learning|ml|deep learning|llm|computer vision|nlp|data (?:scientist|science|engineer(?:ing)?|platform|architect)|analytics engineer|research (?:scientist|engineer)|applied scientist|quantitative (?:researcher|developer|engineer)|product manager|technical program manager|product designer|ux|ui\/ux|ui designer|solutions architect|software architect|cloud (?:architect|engineer|developer)|forward deployed|developer advocate|technical writer|servicenow|salesforce (?:developer|admin(?:istrator)?)|sysadmin|systems administrator|it (?:support|specialist|administrator|engineer|manager|operations)|cyber ?security|penetration tester|soc analyst)\b/i;
+const QUALIFIED = /\b(ai|platform|infrastructure|security|network|systems|linux|database|reliability|integration|automation|test|qa|firmware|embedded|robotics|autonomy|perception|motion planning|controls software|graphics|compiler|kernel|gpu|fpga|asic|silicon|verification|hardware|avionics software|web|mobile|support|sales|solutions|research|product|applications?|enterprise|security operations)\s+(?:\w+\s+)?(engineer|engineering|architect|analyst|scientist|researcher|developer)\b/i;
+const TRADE = /\b(civil|structural|mechanical|electrical|geotechnical|environmental|transportation|roadway|bridge|traffic|water|wastewater|stormwater|construction|preconstruction|project engineer|field engineer|field service|building engineer|mep|hvac|plumbing|fire protection|surveyor|superintendent|estimator|manufacturing engineer|quality engineer|process engineer|chemical engineer|physician|nurse|clinical|therapist|security officer|security guard|guard|patrol|custodian|janitor|porter|maintenance technician|landscape|interior design)\b/i;
+
+/** A job title that is software, data, ML or IT work, for judging a whole company. */
+function isSoftwareTitle(title) {
+  const t = String(title || '');
+  if (SOFTWARE.test(t)) return true;
+  return QUALIFIED.test(t) && !TRADE.test(t);
+}
+
+/** Tech counts under the strict rule: all jobs, and jobs in the US. */
+function softwareCounts(platform, payload) {
+  const jobs = jobsOf(platform, payload);
+  const tech = jobs.filter((j) => isSoftwareTitle(j.title));
+  return { tech: tech.length, techUs: tech.filter((j) => isUs(j.location)).length };
+}
+
+/*
+ * A board belongs in a tech job search when it has real US tech hiring and tech is a real share of it (30%), or
+ * when it simply hires a lot of tech (40+ US roles) and that is still a tenth of its US jobs. Vast, the space
+ * station company, is the second case: 57 US software and systems roles among a mostly hardware board.
+ */
+const MIN_TECH_US = 5;
+const MIN_TECH_SHARE = 0.3;
+const BIG_TECH_US = 40;
+const BIG_TECH_SHARE = 0.1;
+function isTechCompany({ techUs, us }) {
+  if (!us || techUs < MIN_TECH_US) return false;
+  const share = techUs / us;
+  return share >= MIN_TECH_SHARE || (techUs >= BIG_TECH_US && share >= BIG_TECH_SHARE);
 }
 
 /* Boards that repost other employers' jobs (aggregators) or are agencies by name. Their jobs are already on, or
@@ -182,12 +233,15 @@ async function seedStoreSignal(file = STORESIGNAL_FILE) {
 async function validatePending({ limit = 30, pauseMs = 1000, fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   await ensureTable();
   const sequelize = db();
+  await requeueOutdated();
+  // Boards the import already added under an older rule go first: a bad one is live in the feed until checked.
   const [rows] = await sequelize.query(
-    `SELECT id, platform, "boardToken", name FROM "BoardCandidates"
-      WHERE status = 'pending' ORDER BY "sizeHint" DESC, id ASC LIMIT $1`,
-    { bind: [limit] }
+    `SELECT id, platform, "boardToken", name, status FROM "BoardCandidates"
+      WHERE status = 'pending' OR (status = 'added' AND "ruleVersion" < $2)
+      ORDER BY (status = 'added') DESC, "sizeHint" DESC, id ASC LIMIT $1`,
+    { bind: [limit, RULE_VERSION] }
   );
-  const tally = { checked: 0, validated: 0, rejected: 0, rateLimited: false };
+  const tally = { checked: 0, validated: 0, rejected: 0, removed: 0, rateLimited: false };
   for (const c of rows) {
     let verdict;
     try {
@@ -199,12 +253,18 @@ async function validatePending({ limit = 30, pauseMs = 1000, fetchImpl = fetch, 
       await sleep(pauseMs);
       continue;
     }
+    let status = verdict.status;
+    if (c.status === 'added') {
+      // Already a live board: it stays if it still passes, and is switched off (with its jobs) if not.
+      if (verdict.status === 'validated') status = 'added';
+      else { await removeImportedBoard(c, verdict.reason); status = 'removed'; tally.removed += 1; }
+    }
     await sequelize.query(
       `UPDATE "BoardCandidates"
           SET status = $2, reason = $3, name = COALESCE($4, name), jobs = $5, us = $6, tech = $7, "techUs" = $8,
-              score = $9, "checkedAt" = now(), "updatedAt" = now()
+              score = $9, "ruleVersion" = $10, "checkedAt" = now(), "updatedAt" = now()
         WHERE id = $1`,
-      { bind: [c.id, verdict.status, verdict.reason || null, verdict.name || null, verdict.jobs ?? null, verdict.us ?? null, verdict.tech ?? null, verdict.techUs ?? null, verdict.score ?? null] }
+      { bind: [c.id, status, verdict.reason || null, verdict.name || null, verdict.jobs ?? null, verdict.us ?? null, verdict.tech ?? null, verdict.techUs ?? null, verdict.score ?? null, RULE_VERSION] }
     );
     tally.checked += 1;
     tally[verdict.status === 'validated' ? 'validated' : 'rejected'] += 1;
@@ -213,7 +273,40 @@ async function validatePending({ limit = 30, pauseMs = 1000, fetchImpl = fetch, 
   return tally;
 }
 
+/** Candidates validated under an older rule wait to be checked again; they are not promoted on the old verdict. */
+async function requeueOutdated() {
+  await db().query(
+    `UPDATE "BoardCandidates" SET status = 'pending', "updatedAt" = now()
+      WHERE status = 'validated' AND "ruleVersion" < $1`,
+    { bind: [RULE_VERSION] }
+  );
+}
+
+/** Switches off a board the import added, and its jobs, after it failed the current rule. */
+async function removeImportedBoard({ platform, boardToken }, reason) {
+  const { ATSBoard, ExternalJob } = require('../models');
+  await ATSBoard.update(
+    { isActive: false, syncError: `Removed by board import: ${reason || 'failed check'}` },
+    { where: { platform, boardToken } }
+  );
+  await ExternalJob.update(
+    { isActive: false, lastFetchedAt: new Date() },
+    { where: { source: platform, boardToken, isActive: true } }
+  );
+  try { require('./simpleCache').invalidatePrefixDebounced('external_jobs:'); } catch { /* optional */ }
+  try { require('./jobEmbeddingService').invalidateJobsCountCache(); } catch { /* optional */ }
+  console.log(`[BoardImport] removed ${platform}/${boardToken} (${reason})`);
+}
+
 /** Promotes the best validated candidates into ATSBoards while there is room under the cap. */
+/**
+ * An existing board the import may switch back on: inactive only because the active-board cap retired it.
+ * Boards turned off for a blocklisted company, by an admin, or for failing syncs stay off.
+ */
+function canReactivate(board) {
+  return !!board && !board.isActive && /over active board cap/i.test(board.syncError || '');
+}
+
 async function promoteValidated({ maxBoards, batch = 25 } = {}) {
   await ensureTable();
   const { ATSBoard } = require('../models');
@@ -235,11 +328,16 @@ async function promoteValidated({ maxBoards, batch = 25 } = {}) {
   for (const c of rows) {
     let status = 'exists';
     try {
-      const [, created] = await ATSBoard.findOrCreate({
+      const [board, created] = await ATSBoard.findOrCreate({
         where: { platform: c.platform, boardToken: c.boardToken },
         defaults: { name: c.name || displayName(c.boardToken), isActive: true, isStartup: false },
       });
       if (created) { status = 'added'; added += 1; }
+      else if (canReactivate(board)) {
+        // Retired only because the cap was full; the feed was just checked and has US jobs, so it comes back.
+        await board.update({ isActive: true, syncError: null, consecutiveFailures: 0, consecutiveNoChangeSyncs: 0 });
+        status = 'added'; added += 1;
+      }
     } catch (err) {
       status = 'rejected';
       console.warn(`[BoardImport] could not add ${c.platform}/${c.boardToken}: ${err.message}`);
@@ -265,7 +363,8 @@ async function runBoardImportTick({ validateLimit, promoteBatch } = {}) {
 }
 
 module.exports = {
-  parseCsv, candidatesFromRows, judgeBoard, nameFromFeed, roomToPromote,
+  parseCsv, candidatesFromRows, judgeBoard, nameFromFeed, roomToPromote, canReactivate,
+  isSoftwareTitle, isTechCompany, RULE_VERSION,
   fetchFeed, seedCandidates, seedStoreSignal, validatePending, promoteValidated, importStatus, runBoardImportTick,
   SUPPORTED, STORESIGNAL_FILE,
 };

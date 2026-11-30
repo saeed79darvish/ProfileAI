@@ -81,7 +81,7 @@ function startCron({ inline = false } = {}) {
         runBoardImportTick()
           .then(({ seeded, checked, promoted }) => {
             if (seeded.inserted || checked.checked || promoted.added) {
-              console.log(`${tag} Board import: +${seeded.inserted} candidates, checked ${checked.checked} (${checked.validated} ok, ${checked.rejected} rejected${checked.rateLimited ? ', rate limited' : ''}), added ${promoted.added} boards (${promoted.active}/${promoted.cap} active)`);
+              console.log(`${tag} Board import: +${seeded.inserted} candidates, checked ${checked.checked} (${checked.validated} ok, ${checked.rejected} rejected${checked.removed ? `, ${checked.removed} live boards removed` : ''}${checked.rateLimited ? ', rate limited' : ''}), added ${promoted.added} boards (${promoted.active}/${promoted.cap} active)`);
             }
           })
           .catch((err) => console.error(`${tag} Board import error:`, err.message))
