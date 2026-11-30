@@ -5,7 +5,7 @@ import { CONFIG } from '../../config';
  * The first-run tour, drawn inside the real side panel on top of its own controls.
  *
  * Nothing here is a copy of the panel: each step finds the real element on screen
- * (the profile card, the Analyze row, Answer Questions, Quick Fill Basics ...) and
+ * (the profile card, the Analyze row, Answer Questions, Autofill ...) and
  * spotlights it, so the tour is on whatever job page the person is on and stays in
  * step with the panel as it changes. A step whose control is not on screen (no job
  * detected yet, say) shows its card without a spotlight rather than being skipped.
@@ -42,9 +42,9 @@ const SIGNED_IN: Step[] = [
     find: (r) => r.querySelector('.smart-answers-headline'),
   },
   {
-    title: 'Quick Fill Basics',
-    body: 'One click fills your name, email, phone, location and links on the form. It only touches reliable text fields.',
-    find: byText('button.action-btn', 'Quick Fill'),
+    title: 'Autofill',
+    body: 'One click fills your details and every question you have answered before. Answer a new question once and it is filled for you on the next application. Nothing is guessed.',
+    find: byText('button.action-btn', 'Autofill'),
   },
   {
     title: 'Autofill settings',
@@ -62,18 +62,13 @@ const SIGNED_IN: Step[] = [
     find: byText('button.action-btn', 'Cover Letter'),
   },
   {
-    title: 'Add experience by voice',
-    body: 'Say what you did at work and ProfilleAI adds it to your resume, so the next tailored resume has more to work with.',
-    find: byText('button.action-btn', 'Add Experience'),
-  },
-  {
     title: 'Saved answers',
     body: 'Answers you give on applications are remembered and filled in the next time the same kind of question comes up. Manage them here.',
     find: byText('.panel-section', 'Saved Answers'),
   },
   {
     title: 'You are ready',
-    body: 'Open any job posting, Analyze it, then apply with Quick Fill, Answer Questions and a tailored resume. Find a job to start.',
+    body: 'Open any job posting, Analyze it, then apply with Autofill, Answer Questions and a tailored resume. Find a job to start.',
     cta: 'Find jobs',
   },
 ];
@@ -151,7 +146,7 @@ export const PanelTour: React.FC<Props> = ({ mode, onClose }) => {
       <div className={`ptour-card ${rect ? '' : 'centered'}`} ref={card} style={rect && cardTop !== null ? { top: cardTop } : undefined}>
         <div className="ptour-count">{i + 1} of {steps.length}</div>
         <h3>{step.title}</h3>
-        <p>{onJob ? 'You are on a job now. Analyze it, then apply with Quick Fill, Answer Questions and a tailored resume.' : step.body}</p>
+        <p>{onJob ? 'You are on a job now. Analyze it, then apply with Autofill, Answer Questions and a tailored resume.' : step.body}</p>
         <div className="ptour-row">
           {i > 0 ? <button className="ptour-ghost" onClick={() => setI(i - 1)}>Back</button> : <button className="ptour-ghost" onClick={() => finish(false)}>Skip tour</button>}
           <div className="ptour-dots">{steps.map((_, k) => <span key={k} className={k === i ? 'on' : k < i ? 'done' : ''} />)}</div>

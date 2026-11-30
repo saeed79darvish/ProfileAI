@@ -66,6 +66,31 @@ const isSensitive = (question) => {
   return !!(hit && hit.sensitive);
 };
 
+/**
+ * Demographic questions are remembered by topic, not by wording: "I identify my
+ * gender as" and "What is your gender?" are the same question, "transgender" is
+ * not. Order matters (transgender and orientation before gender and sex).
+ */
+const TOPICS = [
+  ['transgender', /transgender/i],
+  ['orientation', /sexual orientation|lgbt/i],
+  ['pronouns', /pronoun/i],
+  ['gender', /\bgender\b|\bsex\b/i],
+  ['ethnicity', /\brace\b|racial|ethnic|hispanic|latin[oax]/i],
+  ['veteran', /veteran|military (status|service)/i],
+  ['disability', /disabilit|disabled|chronic condition/i],
+  ['age', /\bage\b|years old|date of birth|birth ?date|\bdob\b/i],
+  ['religion', /religio/i],
+  ['criminal', /criminal|convict|felony|arrest/i],
+  ['marital', /marital/i],
+  ['pregnancy', /pregnan/i],
+];
+const topicOf = (question) => {
+  if (!isSensitive(question)) return null;
+  const hit = TOPICS.find(([, re]) => re.test(String(question || '')));
+  return hit ? hit[0] : null;
+};
+
 /* ---------- answer to catalog value ---------- */
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9% ]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -136,7 +161,7 @@ const cleanOptions = (options) => (Array.isArray(options) ? options : [])
 
 /**
  * Adds or replaces the learned answer for a question. Pure: returns
- * { items, item } or { skipped: 'sensitive' }, or throws a 400-tagged error.
+ * { items, item }, or throws a 400-tagged error. A demographic question is kept by topic.
  */
 function upsertLearned(current, input = {}, now = new Date(), makeId = () => crypto.randomUUID()) {
   const items = Array.isArray(current) ? current : [];
@@ -145,7 +170,6 @@ function upsertLearned(current, input = {}, now = new Date(), makeId = () => cry
   if (!question) throw badRequest('question is required');
   if (!rawAnswer) throw badRequest('answer is required');
   if (rawAnswer.length > MAX_ANSWER) throw badRequest('answer is too long to remember');
-  if (isSensitive(question)) return { skipped: 'sensitive', items };
   const key = normalizeKey(question);
   if (!key) throw badRequest('question is required');
 
@@ -156,7 +180,8 @@ function upsertLearned(current, input = {}, now = new Date(), makeId = () => cry
   const factId = typeof hit === 'string' ? hit : undefined;
   const choiceValue = factId ? valueFromAnswer(factId, rawAnswer, question) : null;
 
-  const previous = items.find((i) => i.key === key);
+  const topic = topicOf(question);
+  const previous = items.find((i) => i.key === key || (topic && i.topic === topic));
   const item = {
     id: previous ? previous.id : makeId(),
     question,
@@ -165,6 +190,7 @@ function upsertLearned(current, input = {}, now = new Date(), makeId = () => cry
     answer: rawAnswer,
     ...(options.length ? { options } : {}),
     ...(factId ? { factId } : {}),
+    ...(topic ? { topic } : {}),
     ...(choiceValue ? { choiceValue } : {}),
     ...(cleanText(input.company, 120) ? { company: cleanText(input.company, 120) } : {}),
     ...(cleanText(input.jobTitle, 160) ? { jobTitle: cleanText(input.jobTitle, 160) } : {}),
@@ -174,7 +200,7 @@ function upsertLearned(current, input = {}, now = new Date(), makeId = () => cry
     updatedAt: stamp,
     lastUsedAt: previous ? previous.lastUsedAt || null : null,
   };
-  const next = [item, ...items.filter((i) => i.key !== key)].slice(0, MAX_ITEMS);
+  const next = [item, ...items.filter((i) => i.key !== key && i.id !== item.id)].slice(0, MAX_ITEMS);
   return { items: next, item, factId, choiceValue };
 }
 
@@ -236,6 +262,12 @@ async function findLearned(question, learned, runMatch) {
   if (!items.length) return null;
   const key = normalizeKey(question);
   if (!key) return null;
+  // A demographic question matches only the same topic, never by similar words.
+  const topic = topicOf(question);
+  if (topic) {
+    const same = items.find((i) => i.topic === topic);
+    return same ? { item: same, how: 'topic' } : null;
+  }
   const qFact = factOf(question);
   // A question about one catalog fact is never the same as a question about another.
   const compatible = items.filter((i) => !(qFact && i.factId && i.factId !== qFact));
@@ -292,5 +324,5 @@ function learnedDetail(question, found, options) {
 module.exports = {
   MAX_ITEMS, MAX_ANSWER, MAX_QUESTION, RESOLVABLE_FIELDS,
   normalizeKey, jaccard, deterministicMatch, isSensitive, valueFromAnswer, mapAnswerToOption,
-  upsertLearned, editLearned, bumpUses, findLearned, learnedDetail, matchPrompt,
+  topicOf, upsertLearned, editLearned, bumpUses, findLearned, learnedDetail, matchPrompt,
 };

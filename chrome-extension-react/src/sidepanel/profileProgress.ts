@@ -77,7 +77,7 @@ export function computeProfileProgress(profile: FullProfile | null): ProfileProg
     { key: 'account', label: 'Account created', sublabel: '', done: true },
     { key: 'role', label: 'Add your role & industry', sublabel: 'Unlocks job match scoring', done: hasRole },
     { key: 'skills', label: 'Add skills', sublabel: 'Unlocks ATS gap analysis', done: hasSkills },
-    { key: 'contact', label: 'Add contact info', sublabel: 'Unlocks Quick Fill Basics', done: hasContact },
+    { key: 'contact', label: 'Add contact info', sublabel: 'Unlocks Autofill', done: hasContact },
     { key: 'experience', label: 'Add work experience', sublabel: 'Unlocks Cover Letter AI', done: hasExperience },
   ];
 

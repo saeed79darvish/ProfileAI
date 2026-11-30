@@ -8,7 +8,7 @@
 // having a second copy here is what let the content script and the background
 // worker disagree about the same posting.
 import { scrapeJobFromDocument } from '../jobScrape';
-import { scrubIdentifier, parseLocation, patternsFor, isFactShapedQuestion } from '../autofill/fieldRules';
+import { scrubIdentifier, parseLocation, patternsFor, isFactShapedQuestion, pickLocationOption, foldText, isAckStatement, ACK_PREF_KEY } from '../autofill/fieldRules';
 import { findApplyTarget } from '../autofill/applyTarget';
 import { parseWordHint, pickOption, cleanOptionTexts, decideLearn, matchFact, type WordHint, type AnswerCatalog } from '../answerMemory';
 
@@ -131,6 +131,10 @@ let autofillMode: { useSavedAnswers: boolean; useAI: boolean } = { useSavedAnswe
 // When true, autofill ONLY touches reliable text basics (name/email/phone/location/links).
 // Skips selects, custom dropdowns, checkboxes, radios, and AI-suggested fields.
 let basicsOnly = false;
+// Autofill from the panel: on top of the basics, every question the person's saved facts or
+// earlier answers cover is filled, whatever the widget. The rule defaults (a Yes on consent,
+// "prefer not to say" ...) stay off, so nothing is guessed.
+let rememberedFill = false;
 let savedApplicationUrls: Set<string> = new Set();
 let formStepRetryCount = 0;
 const MAX_FORM_STEP_RETRIES = 5;
@@ -1906,8 +1910,65 @@ async function fillChoiceElement(el: HTMLElement, hint: { answer?: string; choic
   }
 }
 
+/** Yes/No answered with two buttons (Ashby's yesno widget and look-alikes). */
+const YESNO_SEL = '.ashby-application-form-input-yesno, [class*="yesno"], [class*="YesNo"]';
+const btnText = (b: Element) => (b.textContent || '').trim();
+function yesNoButtons(el: Element): HTMLElement[] | null {
+  const btns = Array.from(el.querySelectorAll<HTMLElement>(':scope > button, :scope > [role="button"]'));
+  if (btns.length !== 2) return null;
+  const t = btns.map((b) => btnText(b).toLowerCase());
+  return t.includes('yes') && t.includes('no') ? btns : null;
+}
+const isPressed = (b: HTMLElement) =>
+  b.getAttribute('aria-pressed') === 'true' || b.getAttribute('aria-checked') === 'true' || b.getAttribute('data-state') === 'on';
+function yesNoQuestion(group: HTMLElement): string {
+  const field = group.closest('.ashby-application-form-field-entry, fieldset, [class*="field"], [class*="question"]');
+  const lab = field?.querySelector('label, legend, [class*="question-title"]');
+  return (lab && !group.contains(lab) ? lab.textContent || '' : '').trim();
+}
+async function clickYesNo(btns: HTMLElement[], picked: string): Promise<boolean> {
+  const b = btns.find((x) => btnText(x).toLowerCase() === picked.toLowerCase());
+  if (!b) return false;
+  if (isPressed(b)) return true;
+  b.click();
+  await sleep(150);
+  // Widgets that show no pressed state still took the click.
+  return isPressed(b) || !btns.some(isPressed);
+}
+
+/** Statements the form asks the person to accept: one-option radios and single tick boxes. */
+function findAckStatements(container: Element): Array<{ input: HTMLInputElement; question: string; option: string }> {
+  const out: Array<{ input: HTMLInputElement; question: string; option: string }> = [];
+  const shown = choiceInputShown;
+  const groups = new Map<string, HTMLInputElement[]>();
+  container.querySelectorAll<HTMLInputElement>('input[type="radio"]:not([disabled])').forEach((r) => {
+    if (!r.name) return;
+    groups.set(r.name, [...(groups.get(r.name) || []), r]);
+  });
+  groups.forEach((radios) => {
+    if (radios.length !== 1 || radios[0].checked || !shown(radios[0])) return;
+    const { question, options } = radioGroupQuestion(radios);
+    if (options.length === 1 && isAckStatement(question, options[0])) out.push({ input: radios[0], question: question || options[0], option: options[0] });
+  });
+  container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:not([disabled])').forEach((c) => {
+    if (c.checked || c.closest(YESNO_SEL) || !shown(c)) return;
+    const option = (getInputLabel(c) || c.getAttribute('aria-label') || '').trim();
+    const field = c.closest('fieldset, [class*="field"], [class*="question"]');
+    const head = (field?.querySelector('legend, [class*="question-title"]')?.textContent || '').trim();
+    const question = head || option;
+    if (!isFieldRequired(c, `${head} ${option}`)) return;
+    if (isAckStatement(question, option)) out.push({ input: c, question, option });
+  });
+  return out;
+}
+
 async function fillChoiceElementInner(el: HTMLElement, hint: { answer?: string; choiceValue?: string; replace?: boolean }): Promise<boolean> {
   try {
+    const yn = yesNoButtons(el);
+    if (yn) {
+      const pick = pickOption(yn.map(btnText), hint);
+      return pick ? clickYesNo(yn, pick) : false;
+    }
     if (el instanceof HTMLSelectElement) {
       const opts = Array.from(el.options).filter((o) => o.value && o.text.trim());
       const pick = pickOption(opts.map((o) => o.text.trim()), hint);
@@ -2029,7 +2090,8 @@ let factCatalog: AnswerCatalog | null = null;
 const deferredFacts: Array<{ question: string; options: string[]; el: HTMLElement; apply: (picked: string) => boolean }> = [];
 
 function deferFact(question: string, options: string[], el: HTMLElement, apply: (picked: string) => boolean): boolean {
-  if (!matchFact(question, factCatalog)) return false;
+  // Autofill asks memory about every choice, since an earlier answer may cover a question the catalog does not.
+  if (!rememberedFill && !matchFact(question, factCatalog)) return false;
   // The same group can be reached twice (by its container and by its buttons); one answer, one click.
   if (deferredFacts.some((d) => d.question === question)) return true;
   deferredFacts.push({ question, options, el, apply });
@@ -2052,7 +2114,7 @@ async function resolveDeferredFacts(skipped: string[]): Promise<number> {
         const picked = pickOption(b.options, { answer: d.answer, choiceValue: d.choiceValue });
         if (picked && b.apply(picked)) {
           filled++;
-          noteReused(b.el, b.question, d, b.options);
+          noteReused(b.el, b.question, d, b.options, b.apply);
           continue;
         }
       }
@@ -2922,6 +2984,7 @@ function fillAriaRadioGroups(container: Element, profile: any): number {
       t.click();
       return true;
     })) return;
+    if (rememberedFill) return;
 
     // Determine the desired answer based on question context
     let desiredAnswer = '';
@@ -3035,6 +3098,7 @@ function fillAriaRadioGroups(container: Element, profile: any): number {
         t.click();
         return true;
       })) return;
+      if (rememberedFill) return;
       let desiredAnswer = '';
 
       if (q.includes('gender') || q.includes('sex')) {
@@ -3217,6 +3281,7 @@ function fillButtonToggles(container: Element, profile: any): number {
       processedContainers.add(questionContainer);
       return true;
     })) return;
+    if (rememberedFill) return;
 
     let desiredAnswer = '';
 
@@ -3527,6 +3592,64 @@ function fillWorkdayCustomFields(container: Element, profile: any, skipped?: str
   return filled;
 }
 
+const LOCATION_LABEL = /\b(location|city|where (are )?you (are )?(currently )?(based|located|live)|current (city|location))\b/i;
+const NOT_HOME_LOCATION = /relocat|office|prefer|willing|onsite|on-site|hybrid|remote|commut|travel|job location|work location/i;
+
+
+/** The question a typeahead input belongs to: its field's label, then its own attributes. */
+function typeaheadQuestion(input: HTMLInputElement): string {
+  const field = input.closest('.ashby-application-form-field-entry, [class*="field"], [class*="question"], fieldset, li');
+  const lab = field?.querySelector('label, legend, [class*="question-title"], [class*="label"]');
+  return ((lab && !lab.contains(input) ? lab.textContent : '') || getInputLabel(input) || input.getAttribute('aria-label') || input.placeholder || '').trim();
+}
+
+async function fillLocationTypeaheads(container: Element, loc: ReturnType<typeof parseLocation>): Promise<number> {
+  if (!loc.city) return 0;
+  const inputs = Array.from(container.querySelectorAll<HTMLInputElement>('input[role="combobox"], input[aria-autocomplete="list"]'))
+    .filter((i) => !i.disabled && !i.readOnly && !i.value.trim() && i.offsetParent !== null);
+  let filled = 0;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  const type = (input: HTMLInputElement, v: string) => {
+    if (setter) setter.call(input, v); else input.value = v;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  for (const input of inputs) {
+    const q = typeaheadQuestion(input);
+    if (!q || q.length > 120 || !LOCATION_LABEL.test(q) || NOT_HOME_LOCATION.test(q)) continue;
+    try {
+      input.focus();
+      type(input, loc.city);
+      // The suggestions come from a lookup, so wait for them (they belong to this input when aria-controls says so).
+      let options: HTMLElement[] = [];
+      for (let waited = 0; waited < 3000; waited += 150) {
+        await sleep(150);
+        const listId = input.getAttribute('aria-controls') || input.getAttribute('aria-owns');
+        const list = listId ? document.getElementById(listId) : null;
+        options = Array.from((list || document).querySelectorAll<HTMLElement>('[role="option"]')).filter((o) => o.offsetParent !== null);
+        if (options.length) break;
+      }
+      const idx = pickLocationOption(options.map((o) => o.textContent || ''), loc);
+      if (idx >= 0) {
+        commitOptionClick(options[idx]);
+        await sleep(400);
+      }
+      if (idx >= 0 && foldText(input.value).startsWith(foldText(loc.city))) {
+        filled++;
+        console.log('[ProfileAI] ✓ Location picked:', input.value);
+      } else {
+        // No suggestion is the person's place: leave the box as it was, not half-typed.
+        type(input, '');
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        console.log('[ProfileAI] Location: no suggestion matched', loc.city);
+      }
+      input.blur();
+    } catch (e) {
+      console.warn('[ProfileAI] location typeahead failed', e);
+    }
+  }
+  return filled;
+}
+
 async function fillForm(container: Element, silent = false) {
   extFillBegin();
   reusedThisRun = [];
@@ -3715,7 +3838,7 @@ async function fillFormInner(container: Element, silent = false) {
     // 1. Regex pattern matching — test each identifier individually so anchored patterns like ^name$ work
     for (const mapping of fieldMappings) {
       // basicsOnly: skip soft fields like summary/cover-letter/about-me/title — only fill hard basics.
-      if (basicsOnly && (mapping.type === 'summary' || mapping.type === 'title')) continue;
+      if (basicsOnly && !rememberedFill && (mapping.type === 'summary' || mapping.type === 'title')) continue;
       if (mapping.value && mapping.patterns.some((p) => {
         const regex = new RegExp(p, 'i');
         // Scrubbed first: "ethnicity" holds "city" and "relocation" holds "location".
@@ -3834,7 +3957,7 @@ async function fillFormInner(container: Element, silent = false) {
   // Free-text facts from memory. Whatever they fill is not sent on to the AI batch.
   {
     // Quick Fill Basics covers the address and zip, which are basics; everything else waits for the full fill.
-    const textCands = basicsOnly
+    const textCands = basicsOnly && !rememberedFill
       ? factTextCandidates.filter((c) => { const f = matchFact(c.question, factCatalog); return f?.id === 'streetAddress' || f?.id === 'postalCode'; })
       : factTextCandidates;
     filledCount += await fillFactTexts(textCands, skippedFields);
@@ -3843,6 +3966,10 @@ async function fillFormInner(container: Element, silent = false) {
       if ((cq.fieldType === 'text' || cq.fieldType === 'textarea') && (cq.input as HTMLInputElement).value?.trim()) customQuestions.splice(i, 1);
     }
   }
+
+  // Location boxes that only take a pick from their suggestion list (Ashby, Greenhouse).
+  // The text loop skips them on purpose, so they get the city typed and the matching place picked.
+  filledCount += await fillLocationTypeaheads(container, loc);
 
   // --- Handle radio button groups ---
   const radioGroups = new Map<string, HTMLInputElement[]>();
@@ -4052,6 +4179,13 @@ async function fillFormInner(container: Element, silent = false) {
   if (!basicsOnly) filledCount += fillButtonToggles(container, profileData);
   // Yes/No buttons and ARIA radios that ask about a stored fact, answered from memory.
   if (!basicsOnly) filledCount += await resolveDeferredFacts(skippedFields);
+  // Autofill: the same widgets, answered only from memory. The two passes queue each question
+  // and return before their rule defaults (see rememberedFill).
+  if (basicsOnly && rememberedFill) {
+    fillAriaRadioGroups(container, profileData);
+    fillButtonToggles(container, profileData);
+    filledCount += await resolveDeferredFacts(skippedFields);
+  }
 
   // --- Handle custom dropdown widgets (React Select, Listbox, Combobox) ---
   const aiDropdownPending: AiDropdownCandidate[] = [];
@@ -4225,14 +4359,55 @@ async function fillFormInner(container: Element, silent = false) {
   const needsYou = emptyRequiredFields(container);
   needsYou.forEach(({ el }) => flagNeedsYou(el));
 
+  // Statements to accept (arbitration, privacy notice ...). Accepted only when the person said
+  // to accept them for future applications; otherwise the panel asks, once.
+  const askAcks: Array<{ id: string; question: string; option: string }> = [];
+  if (rememberedFill) {
+    const acks = findAckStatements(container);
+    let autoAccept = false;
+    if (acks.length) {
+      try { autoAccept = !!(await chrome.storage.local.get(ACK_PREF_KEY))[ACK_PREF_KEY]; } catch (_) { /* ask instead */ }
+    }
+    for (const a of acks) {
+      const apply = () => { if (!a.input.checked) a.input.click(); return a.input.checked; };
+      if (autoAccept && apply()) {
+        filledCount++;
+        noteReused(a.input, a.question, { answer: a.option }, [a.option], () => apply());
+        continue;
+      }
+      const question = cleanQuestionLabel(a.question);
+      const id = hashString(`${question}::ack::${askAcks.length}`);
+      detectedQuestionRegistry.set(id, a.input);
+      detectedQuestionLabels.set(id, question);
+      reusedTargets.set(id, { el: a.input, options: [a.option], apply: () => apply() });
+      askAcks.push({ id, question, option: a.option });
+    }
+  }
+
+  // Zip and street address boxes still empty: nothing saved answers them yet, and they
+  // are never guessed from the city. The panel asks the person once and saves the answer.
+  const askFacts: Array<{ id: string; question: string; factId: string }> = [];
+  for (const c of factTextCandidates) {
+    if (c.input.value.trim() || !document.body.contains(c.input)) continue;
+    const factId = matchFact(c.question, factCatalog)?.id;
+    if (factId !== 'postalCode' && factId !== 'streetAddress') continue;
+    if (askFacts.some((f) => f.factId === factId)) continue;
+    const question = cleanQuestionLabel(c.question);
+    const id = hashString(`${question}::ask::${factId}`);
+    detectedQuestionRegistry.set(id, c.input as HTMLElement);
+    detectedQuestionLabels.set(id, question);
+    reusedTargets.set(id, { el: c.input as HTMLElement, options: [] });
+    askFacts.push({ id, question, factId });
+  }
+
   // Required dropdowns still empty: tell the panel, which shows their real
   // options as buttons so the person can choose.
   try {
     const stillEmpty = (await detectChoiceQuestions(0)).filter((q) => !q.optional && q.options && q.options.length);
-    if (stillEmpty.length > 0 || reusedThisRun.length > 0) {
+    if (stillEmpty.length > 0 || reusedThisRun.length > 0 || askFacts.length > 0 || askAcks.length > 0) {
       chrome.runtime.sendMessage({
         type: 'QUICKFILL_NEEDS_CHOICES',
-        data: { count: stillEmpty.length, reused: reusedThisRun.slice(0, 30) },
+        data: { count: stillEmpty.length, reused: reusedThisRun.slice(0, 30), facts: askFacts, acks: askAcks },
       }).catch(() => {});
     }
   } catch (_) { /* the amber rings still mark them */ }
@@ -4242,7 +4417,7 @@ async function fillFormInner(container: Element, silent = false) {
     const uniqueSkipped = Array.from(new Set(skippedFields.map(s => s.trim()).filter(Boolean)));
     if (names.length > 0) {
       const shown = names.slice(0, 3).join(', ') + (names.length > 3 ? ` +${names.length - 3} more` : '');
-      showNotification(`✓ Filled ${verifiedCount} fields. Needs you: ${shown}`, 7000);
+      showNotification(`✓ Filled ${verifiedCount} fields. Needs you: ${shown}. Answer them once and we fill them next time.`, 8000);
     } else if (uniqueSkipped.length > 0) {
       const preview = uniqueSkipped.slice(0, 2).map(s => s.length > 30 ? s.substring(0, 30) + '…' : s).join(', ');
       const more = uniqueSkipped.length > 2 ? ` +${uniqueSkipped.length - 2} more` : '';
@@ -4682,6 +4857,7 @@ function setupMessageListener() {
         if (message.data) profileData = message.data;
         if (message.autofillMode) autofillMode = message.autofillMode;
         basicsOnly = !!message.basicsOnly;
+        rememberedFill = !!message.remembered;
         handleAutofill();
         sendResponse({ success: true });
         break;
@@ -4801,6 +4977,16 @@ function isElementVisible(el: HTMLElement): boolean {
   if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
   if (el.offsetHeight === 0 && el.offsetWidth === 0) return false;
   return true;
+}
+
+/**
+ * Radios and tick boxes are often drawn by the page and the real input made transparent
+ * (Ashby: opacity 0). Such an input counts as shown when the option around it is.
+ */
+function choiceInputShown(input: HTMLElement): boolean {
+  if (isElementVisible(input)) return true;
+  const wrap = input.parentElement?.closest<HTMLElement>('label, fieldset, [class*="option"], [class*="field"], [role="radiogroup"]');
+  return !!wrap && isElementVisible(wrap);
 }
 
 /** Helper text a form shows around a field: aria-describedby, hint paragraphs, the label itself. */
@@ -4992,9 +5178,17 @@ async function detectChoiceQuestions(startIdx: number) {
     groups.set(r.name, list);
   });
   groups.forEach((radios) => {
-    if (radios.some((r) => r.checked) || !isElementVisible(radios[0])) return;
+    if (radios.some((r) => r.checked) || !choiceInputShown(radios[0])) return;
     const { question, options } = radioGroupQuestion(radios);
     if (options.length) push(radios[0], question, 'radio', options, isFieldRequired(radios[0], question));
+  });
+
+  // Yes/No buttons: the panel shows them as a choice; picking one clicks the real button.
+  document.querySelectorAll<HTMLElement>(YESNO_SEL).forEach((g) => {
+    const btns = yesNoButtons(g);
+    if (!btns || btns.some(isPressed) || !isElementVisible(g)) return;
+    const q = yesNoQuestion(g);
+    if (q) push(g, q, 'radio', btns.map(btnText), isFieldRequired(g, q));
   });
 
   const comboboxes = Array.from(document.querySelectorAll<HTMLInputElement>('input[role="combobox"]')).slice(0, 25);
@@ -5072,12 +5266,23 @@ function resolveRegistered(questionId: string): HTMLElement | null {
 }
 
 async function insertAnswerIntoField(questionId: string, answer: string, choiceValue?: string, replace?: boolean): Promise<boolean> {
+  // A reused answer goes back through the widget that took it the first time.
+  const reused = reusedTargets.get(questionId);
+  if (reused && document.body.contains(reused.el)) {
+    if (reused.apply) {
+      const picked = pickOption(reused.options, { answer, choiceValue });
+      if (!picked) return false;
+      clearFieldHighlight();
+      return reused.apply(picked);
+    }
+    detectedQuestionRegistry.set(questionId, reused.el);
+  }
   const el = resolveRegistered(questionId);
   if (!el) {
     return false;
   }
   clearFieldHighlight();
-  if (el instanceof HTMLSelectElement || el.getAttribute('role') === 'combobox' || (el instanceof HTMLInputElement && el.type === 'radio') || el.closest('[class*="select__control"]')) {
+  if (el instanceof HTMLSelectElement || el.getAttribute('role') === 'combobox' || (el instanceof HTMLInputElement && el.type === 'radio') || el.closest('[class*="select__control"]') || yesNoButtons(el)) {
     return fillChoiceElement(el, { answer, choiceValue, replace });
   }
   if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
@@ -5118,7 +5323,15 @@ interface ReusedEntry {
 let reusedThisRun: ReusedEntry[] = [];
 
 /** Remember a field the extension filled from an earlier answer, so the panel can list it with a Change button. */
-function noteReused(el: HTMLElement, question: string, d: any, options: string[]) {
+/**
+ * Where each reused answer lives on the page, and how to set it again. Kept apart from
+ * detectedQuestionRegistry, which every question scan clears: the review list is opened
+ * after a scan, and its Use again and Change buttons must still reach the field.
+ * `apply` is set for widgets the generic insert cannot click (Yes/No buttons, ARIA radios).
+ */
+const reusedTargets = new Map<string, { el: HTMLElement; options: string[]; apply?: (picked: string) => boolean }>();
+
+function noteReused(el: HTMLElement, question: string, d: any, options: string[], apply?: (picked: string) => boolean) {
   try {
     const q = cleanQuestionLabel(question);
     if (!q || reusedThisRun.some((r) => r.question === q)) return;
@@ -5127,6 +5340,7 @@ function noteReused(el: HTMLElement, question: string, d: any, options: string[]
     const id = hashString(`${q}::reused::${reusedThisRun.length}`);
     detectedQuestionRegistry.set(id, el);
     detectedQuestionLabels.set(id, q);
+    reusedTargets.set(id, { el, options: options || [], ...(apply ? { apply } : {}) });
     reusedThisRun.push({
       id, question: q, answer: String(d.answer || ''), options: cleanOptionTexts(options || []), fieldType,
       ...(d.learnedId ? { learnedId: String(d.learnedId) } : {}),
@@ -5205,8 +5419,46 @@ function learnFromPage(el: Element) {
     if (!looksLikeApplicationForm()) return;
     const t = describeLearnTarget(el);
     if (!t) return;
+    if (t.kind === 'text' && t.inputType === 'text' && t.question) void rememberAddressFact(t.question, t.answer);
     const job = currentJobForLearning();
     const decision = decideLearn({ ...t, company: job.company, jobTitle: job.title });
+    if (!decision.learn) return;
+    const key = decision.payload.question.toLowerCase();
+    if (lastLearned.get(key) === decision.payload.answer) return;
+    lastLearned.set(key, decision.payload.answer);
+    chrome.runtime.sendMessage({ type: 'LEARNED_SAVE', data: decision.payload }).catch(() => {});
+  } catch (_) { /* learning must never get in the way of the page */ }
+}
+
+/**
+ * A zip or street address the person types is kept as their fact (not as a learned answer,
+ * which skips personal fields), so the next Autofill fills it. Only a value that looks
+ * like one is kept, and only when it changed.
+ */
+const savedAddressFacts = new Map<string, string>();
+async function rememberAddressFact(question: string, answer: string) {
+  try {
+    const value = (answer || '').trim();
+    if (!value) return;
+    if (!factCatalog) {
+      const cat = await chrome.runtime.sendMessage({ type: 'MEMORY_CATALOG' });
+      factCatalog = cat?.catalog || null;
+    }
+    const id = matchFact(question, factCatalog)?.id;
+    if (id === 'postalCode' && !/^(\d{5}(-\d{4})?|[A-Za-z]\d[A-Za-z][ -]?\d[A-Za-z]\d|[A-Za-z0-9][A-Za-z0-9 -]{2,9})$/.test(value)) return;
+    if (id === 'streetAddress' && (value.length < 5 || value.length > 120 || !/\d/.test(value))) return;
+    if (id !== 'postalCode' && id !== 'streetAddress') return;
+    if (savedAddressFacts.get(id) === value) return;
+    savedAddressFacts.set(id, value);
+    await chrome.runtime.sendMessage({ type: 'MEMORY_SAVE', data: { answerFacts: { [id]: { value } } } });
+  } catch (_) { /* remembering must never get in the way of the page */ }
+}
+
+function learnChoice(question: string, answer: string, options: string[]) {
+  try {
+    if (extFillDepth > 0 || !extAlive() || !looksLikeApplicationForm()) return;
+    const job = currentJobForLearning();
+    const decision = decideLearn({ question: cleanQuestionLabel(question), answer, kind: 'choice', options, tag: 'button', inputType: 'radio', company: job.company, jobTitle: job.title });
     if (!decision.learn) return;
     const key = decision.payload.question.toLowerCase();
     if (lastLearned.get(key) === decision.payload.answer) return;
@@ -5264,6 +5516,13 @@ function setupPageLearning() {
         if (!e.isTrusted || extFillDepth > 0) return;
         if (e instanceof KeyboardEvent && e.key !== 'Enter' && e.key !== 'Tab') return;
         const t = e.target instanceof Element ? e.target : null;
+        // A Yes/No button the person clicked is remembered like a dropdown answer.
+        const ynBtn = t?.closest<HTMLElement>('button, [role="button"]');
+        const ynGroup = ynBtn?.parentElement;
+        if (ynBtn && ynGroup && yesNoButtons(ynGroup)) {
+          window.setTimeout(() => learnChoice(yesNoQuestion(ynGroup), btnText(ynBtn), yesNoButtons(ynGroup)!.map(btnText)), 300);
+          return;
+        }
         const control = t?.closest(SELECT_CONTROL_SEL)
           || (t?.closest('[class*="select__menu"]') ? (document.activeElement as Element | null)?.closest(SELECT_CONTROL_SEL) : null)
           || (document.activeElement as Element | null)?.closest(SELECT_CONTROL_SEL);

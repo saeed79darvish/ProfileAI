@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { ACK_PREF_KEY } from '../../autofill/fieldRules';
 
 export interface AutofillMode {
   useSavedAnswers: boolean;
@@ -20,10 +21,18 @@ export const getAutofillMode = async (): Promise<AutofillMode> => {
 export const AutofillSettings: React.FC = () => {
   const [mode, setMode] = useState<AutofillMode>(DEFAULT_MODE);
   const [expanded, setExpanded] = useState(false);
+  const [acceptAcks, setAcceptAcks] = useState(false);
 
   useEffect(() => {
     getAutofillMode().then(setMode);
+    chrome.storage.local.get(ACK_PREF_KEY).then((v) => setAcceptAcks(!!v[ACK_PREF_KEY])).catch(() => {});
   }, []);
+
+  const toggleAcks = () => {
+    const next = !acceptAcks;
+    setAcceptAcks(next);
+    chrome.storage.local.set({ [ACK_PREF_KEY]: next }).catch(() => {});
+  };
 
   const updateMode = (update: Partial<AutofillMode>) => {
     const newMode = { ...mode, ...update };
@@ -84,6 +93,18 @@ export const AutofillSettings: React.FC = () => {
               </span>
             </div>
             <div className={`toggle ${mode.useAI ? 'active' : ''}`} onClick={() => updateMode({ useAI: !mode.useAI })}>
+              <div className="toggle-thumb" />
+            </div>
+          </label>
+
+          <label className="setting-row">
+            <div className="setting-info">
+              <span className="setting-label">Accept acknowledgement statements</span>
+              <span className="setting-desc">
+                Tick statements like arbitration or privacy notices for you. Sign-ups are never ticked.
+              </span>
+            </div>
+            <div className={`toggle ${acceptAcks ? 'active' : ''}`} onClick={toggleAcks}>
               <div className="toggle-thumb" />
             </div>
           </label>

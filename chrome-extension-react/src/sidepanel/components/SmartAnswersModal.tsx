@@ -7,7 +7,9 @@ import {
   youAnsweredLine, useSuggestionLabel, buildReviewList,
   type AnswerCatalog, type AnswerDetail, type NeedsFact, type LearnedFrom,
 } from '../../answerMemory';
+import { detectQuestionsAllFrames, sendToQuestionFrame } from '../frames';
 import { getCatalog, saveFact, learnedSave } from '../memoryApi';
+import { ACK_PREF_KEY } from '../../autofill/fieldRules';
 
 /** A field Quick Fill filled from an earlier answer, as the page reports it. */
 export interface ReusedQuestion {
@@ -33,6 +35,20 @@ interface ResultRow {
 
 /** Snapshot of a generation that ran in the service worker, used to rebuild
  *  the modal when the panel was closed while it was working. */
+/** A box Autofill could not fill because the fact is not saved yet (zip, street address). */
+export interface AskFact {
+  id: string;
+  question: string;
+  factId: string;
+}
+
+/** A statement the form asks the person to accept (arbitration, privacy notice). */
+export interface AskAck {
+  id: string;
+  question: string;
+  option: string;
+}
+
 export interface SmartAnswersRestore {
   questions: DetectedQuestion[];
   status: 'generating' | 'ready' | 'error';
@@ -53,6 +69,10 @@ interface SmartAnswersModalProps {
   choicesOnly?: boolean;
   /** Fields Quick Fill filled from earlier answers, listed first with a Change button. */
   reused?: ReusedQuestion[];
+  /** Boxes to ask the person about once (zip, street address); the answer is saved as their fact. */
+  askFacts?: AskFact[];
+  /** Statements to accept. Never ticked without the person; they can say to accept them from now on. */
+  acks?: AskAck[];
   /** Bracket the batch request so the panel knows this instance is awaiting
    *  it and shouldn't also apply the mirrored result. */
   onOpStart?: () => void;
@@ -69,6 +89,8 @@ const REFINES: Array<{ id: Refine; label: string }> = [
 ];
 
 const PRIVACY_LINE = 'This stays private. We never share it, and we only use it to answer the custom questions on your applications.';
+
+const SENSITIVE_PRIVACY_LINE = 'Saved to your account so you answer this once. We never share it or use it for anything else. You can delete it any time in Saved Answers.';
 
 const TEXT_TYPES = new Set(['textarea', 'longtext', 'contenteditable']);
 const isTextQuestion = (q: DetectedQuestion) => TEXT_TYPES.has(q.fieldType);
@@ -165,7 +187,7 @@ const OptionAsk: React.FC<{
     )}
     <p className="aq-fact-ask">
       {sensitive
-        ? 'This one is yours to choose. We never save it or fill it for you.'
+        ? 'This one is yours to choose. We only fill it from your own earlier answer, never a guess.'
         : changing
           ? 'Choose another answer. It goes into the form and we will remember it.'
           : 'Choose your answer. It goes into the form as you pick it.'}
@@ -181,7 +203,7 @@ const OptionAsk: React.FC<{
           <input type="checkbox" checked={save} onChange={(e) => onToggleSave(e.target.checked)} />
           <span>Save for next time</span>
         </label>
-        {save && <p className="aq-privacy">{PRIVACY_LINE}</p>}
+        {save && <p className="aq-privacy">{sensitive ? SENSITIVE_PRIVACY_LINE : PRIVACY_LINE}</p>}
       </>
     )}
     {onCancel && (
@@ -201,6 +223,8 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
   restore = null,
   choicesOnly = false,
   reused = [],
+  askFacts = [],
+  acks = [],
   onOpStart,
   onOpEnd,
 }) => {
@@ -215,6 +239,8 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
   const [saveNext, setSaveNext] = useState<Record<string, boolean>>({});
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [changeId, setChangeId] = useState<string | null>(null);
+  const [acksDone, setAcksDone] = useState(false);
+  const [ackAlways, setAckAlways] = useState(true);
   const [reusedIds, setReusedIds] = useState<string[]>([]);
   const ranOnce = useRef(false);
   const highlightedId = useRef<string | null>(null);
@@ -229,7 +255,7 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
     highlightedId.current = on ? qid : null;
     try {
       const tabId = await activeTabId();
-      if (tabId) await chrome.tabs.sendMessage(tabId, { type: 'HIGHLIGHT_FIELD', data: { questionId: qid, on } });
+      if (tabId) await sendToQuestionFrame(tabId, qid, { type: 'HIGHLIGHT_FIELD', data: { questionId: qid, on } });
     } catch (_) { /* page not reachable: the card still works */ }
   }, []);
 
@@ -240,7 +266,7 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
       const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       if (!tab?.id) throw new Error('No active tab');
       const [detectResp, catalog] = await Promise.all([
-        chrome.tabs.sendMessage(tab.id, { type: 'DETECT_QUESTIONS' }).catch(() => null),
+        detectQuestionsAllFrames<DetectedQuestion>(tab.id).then((questions) => ({ questions })).catch(() => null),
         getCatalog(),
       ]);
       const all: DetectedQuestion[] = Array.isArray(detectResp?.questions) ? detectResp.questions : [];
@@ -266,12 +292,31 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
           detail: { answer: r.answer, source: 'learned', ...(r.learnedId ? { learnedId: r.learnedId } : {}), ...(r.learnedFrom ? { learnedFrom: r.learnedFrom } : {}) },
         };
       });
-      const taken = new Set(reusedNow.map((r) => r.question.toLowerCase()));
+      // Facts Autofill had no saved value for: asked once, right after the reused answers.
+      for (const f of askFacts) {
+        const known = (catalog as AnswerCatalog | null)?.facts?.find((c) => c.id === f.factId);
+        reusedQs.push({ id: f.id, question: f.question, fieldType: 'text', optional: false, index: -100 - reusedQs.length });
+        reusedAnswers[f.id] = {
+          questionId: f.id, question: f.question, answer: '',
+          detail: {
+            answer: '', source: 'needs_you',
+            needsFact: {
+              id: f.factId,
+              label: known?.label || f.question,
+              ask: f.factId === 'postalCode' ? 'What is your zip code? Tell us once and we fill it on every application.'
+                : 'What is your street address? Tell us once and we fill it on every application.',
+              type: 'text',
+            },
+          },
+        };
+      }
+      const taken = new Set([...reusedQs, ...acks].map((r) => r.question.toLowerCase()));
       const fresh = detected.filter((q) => !taken.has(q.question.toLowerCase()));
       setReusedIds(reusedNow.map((r) => r.id));
       if (fresh.length === 0 && reusedQs.length === 0) {
         setQuestions([]);
-        setStatus('empty');
+        // Statements to accept still show, above an empty list.
+        setStatus(acks.length ? 'ready' : 'empty');
         return;
       }
       if (fresh.length === 0) {
@@ -326,7 +371,7 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
     }
     // onOpStart/onOpEnd are deliberately not dependencies: the panel passes
     // fresh arrows on every render and they only touch a ref.
-  }, [currentJob, onAnswersGenerated, choicesOnly, reused]);
+  }, [currentJob, onAnswersGenerated, choicesOnly, reused, askFacts, acks]);
 
   // Rehydrate from a background run. Declared BEFORE the auto-run effect so
   // `ranOnce` is already set by the time that one checks it, otherwise
@@ -372,12 +417,30 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
     const tabId = await activeTabId();
     if (!tabId) return false;
     try {
-      const resp = await chrome.tabs.sendMessage(tabId, { type: 'INSERT_ANSWER', data: { questionId: qid, answer, choiceValue, replace } });
+      const resp = await sendToQuestionFrame(tabId, qid, { type: 'INSERT_ANSWER', data: { questionId: qid, answer, choiceValue, replace } });
       return !!resp?.success;
     } catch {
       return false;
     }
   }, []);
+
+  // A new list of statements (a new Autofill) asks again.
+  useEffect(() => { setAcksDone(false); }, [acks]);
+
+  /** The person accepted the form's statements; optionally, the same kind from now on. */
+  const handleAcceptAcks = useCallback(async () => {
+    let ok = 0;
+    for (const a of acks) if (await insertInto(a.id, a.option)) ok++;
+    if (ackAlways) {
+      try { await chrome.storage.local.set({ [ACK_PREF_KEY]: true }); } catch (_) { /* asked again next time */ }
+    }
+    setAcksDone(true);
+    if (ok === acks.length) {
+      onNotification(ackAlways ? 'Accepted. Autofill accepts statements like these from now on.' : 'Accepted', 'success');
+    } else {
+      onNotification(`Accepted ${ok} of ${acks.length}. Tick the rest on the page.`, 'warning');
+    }
+  }, [acks, ackAlways, insertInto, onNotification]);
 
   const handleUse = useCallback(async (qid: string) => {
     const a = answers[qid];
@@ -514,7 +577,8 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
     let detail: AnswerDetail = { answer: label, source: 'fact', factId: fact.id, choiceValue: value };
     if (save) {
       const saved = await saveFact(fact.id, value);
-      if (saved) {
+      // A typed fact (zip, street address) is already the answer; only a choice needs mapping to the options.
+      if (saved && fact.type !== 'text') {
         // The server now knows the fact, so it can map it to this exact question.
         try {
           const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -527,7 +591,7 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
           });
           if (resp?.success && resp.detail?.source === 'fact' && resp.detail.answer) detail = resp.detail;
         } catch (_) { /* keep the local answer */ }
-      } else {
+      } else if (!saved) {
         onNotification('Could not save that for next time. Filling it in anyway.', 'warning');
       }
     }
@@ -588,6 +652,11 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
                 {currentJob.title}{currentJob.company ? ` at ${currentJob.company}` : ''}
               </p>
             )}
+            {choicesOnly && (
+              <p className="smart-answers-subtitle">
+                Choose once. We remember it and fill it for you next time.
+              </p>
+            )}
           </div>
           <button className="btn-icon modal-close" onClick={onClose} aria-label="Close">
             <svg viewBox="0 0 24 24" fill="none">
@@ -637,6 +706,27 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
               <button className="btn primary small" onClick={runDetectAndAnswer} style={{ marginTop: 12 }}>
                 Try again
               </button>
+            </div>
+          )}
+
+          {(status === 'generating' || status === 'ready') && acks.length > 0 && !acksDone && (
+            <div className="aq-card aq-ack">
+              <h4 className="aq-group-title">Statements to accept</h4>
+              <p className="aq-fact-ask">
+                This form asks you to accept {acks.length === 1 ? 'a statement' : `${acks.length} statements`}:{' '}
+                <strong>{acks.map((a) => a.question.replace(/[:*\s]+$/, '')).join(', ')}</strong>.
+                Read {acks.length === 1 ? 'it' : 'them'} on the page before you accept.
+              </p>
+              <label className="aq-toggle">
+                <input type="checkbox" checked={ackAlways} onChange={(e) => setAckAlways(e.target.checked)} />
+                <span>Accept statements like these for me on future applications</span>
+              </label>
+              {ackAlways && (
+                <p className="aq-privacy">You can turn this off any time in Autofill Settings. Sign-ups such as newsletters or text messages are never accepted for you.</p>
+              )}
+              <div className="aq-actions">
+                <button className="aq-btn primary" onClick={handleAcceptAcks}>Accept</button>
+              </div>
             </div>
           )}
 
@@ -741,7 +831,7 @@ export const SmartAnswersModal: React.FC<SmartAnswersModalProps> = ({
                       <OptionAsk
                         options={q.options}
                         sensitive={isSensitiveQuestion(q.question)}
-                        canSave={canSaveFromOptions(a.detail.needsFact || null, q.question, q.options)}
+                        canSave={isSensitiveQuestion(q.question) || canSaveFromOptions(a.detail.needsFact || null, q.question, q.options)}
                         save={saveNext[q.id] !== false}
                         onToggleSave={(v) => setSaveNext((p) => ({ ...p, [q.id]: v }))}
                         onPick={(o) => handleOptionPick(q.id, o)}

@@ -5,7 +5,7 @@ import { runBackgroundTask, sweepInterruptedTasks, jobTaskKey } from '../tasks';
 import { scrapeJobFromDocument, mergeScrapes } from '../jobScrape';
 import { parseLimit, type LimitInfo } from '../sidepanel/tailorLogic';
 import {
-  ANSWERS_RULES_VERSION, applyRulesVersion, buildSeedStoryPatch, matchFact, decideLearn, isMemorySource, isSensitiveQuestion,
+  ANSWERS_RULES_VERSION, applyRulesVersion, buildSeedStoryPatch, matchFact, decideLearn, isMemorySource,
   type AnswerCatalog, type AnswerDetail, type LearnInput, type LearnedItem,
 } from '../answerMemory';
 
@@ -269,6 +269,35 @@ async function handleMessage(
         const profile = await fetchProfile();
         sendResponse({ profile });
         break;
+
+      case 'GET_FIRST_JOB': {
+        // A recommended job for this profile, as its real application page.
+        const r = await authedApi('GET', '/external-jobs/recommended?limit=8', undefined, { retryTransient: true });
+        const jobs: any[] = Array.isArray(r.body?.jobs) ? r.body.jobs : [];
+        const pick = jobs.find(j => /^https?:\/\//i.test(j.applyUrl || ''));
+        if (!pick) { sendResponse({ opened: false }); break; }
+        // Open the application in a new tab and the panel on it, so the tour starts there.
+        // Chrome's side panel can only open inside the click's user gesture, which is long
+        // gone after the network call above, so the in-page panel (the same screen the
+        // floating button opens) is shown once the page's content script is ready.
+        const tab = await chrome.tabs.create({ url: pick.applyUrl, active: true });
+        const tabId = tab.id;
+        if (tabId != null) {
+          let sidePanelOpened = false;
+          try { await chrome.sidePanel.open({ tabId }); sidePanelOpened = true; } catch (_) {}
+          if (!sidePanelOpened) {
+            for (let i = 0; i < 30; i++) {
+              await new Promise((r) => setTimeout(r, 700));
+              try {
+                const resp = await chrome.tabs.sendMessage(tabId, { type: 'OPEN_OVERLAY' });
+                if (resp?.success) break;
+              } catch (_) { /* page still loading, or the content script is not there yet */ }
+            }
+          }
+        }
+        sendResponse({ opened: true });
+        break;
+      }
 
       case 'GET_SAVED_ANSWERS':
         const { savedAnswers } = await chrome.storage.local.get('savedAnswers');
@@ -3010,7 +3039,7 @@ async function factDropdownAnswers(d: { fields: Array<{ question: string; option
   // Free-text boxes go only when the catalog recognises the fact: the server answers a
   // fact deterministically, but would send any other open question to the model.
   const asText = d.fieldType === 'text';
-  const candidates = (d.fields || []).filter((f) => !!matchFact(f.question, catalog) || (learned && !asText && !isSensitiveQuestion(f.question)));
+  const candidates = (d.fields || []).filter((f) => !!matchFact(f.question, catalog) || (learned && !asText));
   if (candidates.length === 0) return { success: true as const, matched: [] as string[], details: {} as Record<string, AnswerDetail> };
   const res = await generateAIAnswers(
     candidates.map((f) => f.question),
@@ -3070,7 +3099,7 @@ async function generateSmartAnswers(payload: {
       }
       // A dropdown or radio question the memory does not cover is never sent to
       // the model: the person chooses it from the form's real options.
-      if (!TEXT_FIELD_TYPES.has(q.fieldType) && !matchFact(q.question, catalog) && !(learnedAvailable && !isSensitiveQuestion(q.question))) {
+      if (!TEXT_FIELD_TYPES.has(q.fieldType) && !matchFact(q.question, catalog) && !learnedAvailable) {
         results.set(q.id, { questionId: q.id, question: q.question, answer: '', source: 'needs_you', detail: { answer: '', source: 'needs_you' } });
         continue;
       }

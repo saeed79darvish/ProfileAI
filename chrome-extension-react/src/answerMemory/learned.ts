@@ -1,5 +1,5 @@
 import type { DetailSource, LearnedFrom, LearnedItem } from './types';
-import { cleanOptionTexts, isPlaceholderOption, isSensitiveQuestion } from './match';
+import { cleanOptionTexts, isPlaceholderOption } from './match';
 
 /** What we send to the server when the person answers a question. */
 export interface LearnPayload {
@@ -45,7 +45,7 @@ export function isPersonalField(question: string, hints = ''): boolean {
 
 /**
  * Decides whether an answer the person just gave is worth remembering. Pure:
- * the caller reads the page, this applies the rules. Nothing sensitive, nothing
+ * the caller reads the page, this applies the rules. Demographic answers are kept (by topic, on the server), nothing
  * about who they are, nothing long, nothing the server would have to guess.
  */
 export function decideLearn(input: LearnInput): LearnDecision {
@@ -58,7 +58,6 @@ export function decideLearn(input: LearnInput): LearnDecision {
   if ((input.tag || '').toLowerCase() === 'textarea') return { learn: false, reason: 'long text' };
   const type = (input.inputType || '').toLowerCase();
   if (['password', 'email', 'tel', 'file', 'hidden', 'url', 'search', 'number', 'date'].includes(type)) return { learn: false, reason: 'personal field' };
-  if (isSensitiveQuestion(question)) return { learn: false, reason: 'sensitive' };
   if (isPersonalField(question, input.fieldHints)) return { learn: false, reason: 'personal field' };
   if (input.kind === 'text' && answer.length > MAX_TEXT_LEARN_CHARS) return { learn: false, reason: 'long text' };
   if (input.kind === 'choice' && answer.length > 200) return { learn: false, reason: 'long answer' };

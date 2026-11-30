@@ -1,14 +1,16 @@
 import React, { useState, useEffect } from 'react';
 import { CONFIG } from '../config';
 import { BrandLogo } from '../components/BrandLogo';
+import { GoogleSignInButton } from '../sidepanel/components/GoogleSignInButton';
+import { LinkedInSignInButton } from '../sidepanel/components/LinkedInSignInButton';
 import type { FullProfile } from '../types';
 import './onboarding.css';
 
 /* ──────────────────────────────────────────────
    Inline Auth Form
    ────────────────────────────────────────────── */
-interface InlineAuthProps { onAuthSuccess: () => void }
-const InlineAuthForm: React.FC<InlineAuthProps> = ({ onAuthSuccess }) => {
+interface InlineAuthProps { onAuthSuccess: () => void; onNotRegistered: () => void }
+const InlineAuthForm: React.FC<InlineAuthProps> = ({ onAuthSuccess, onNotRegistered }) => {
   const [tab, setTab] = useState<'signin' | 'create'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -40,6 +42,11 @@ const InlineAuthForm: React.FC<InlineAuthProps> = ({ onAuthSuccess }) => {
         <button type="button" className={`auth-tab ${tab === 'signin' ? 'active' : ''}`} onClick={() => { setTab('signin'); setError(null); }}>Sign In</button>
         <button type="button" className={`auth-tab ${tab === 'create' ? 'active' : ''}`} onClick={() => { setTab('create'); setError(null); }}>Create Account</button>
       </div>
+      <div className="auth-social">
+        <GoogleSignInButton onAuthSync={onAuthSuccess} onNotRegistered={onNotRegistered} />
+        <LinkedInSignInButton onAuthSync={onAuthSuccess} onNotRegistered={onNotRegistered} />
+      </div>
+      <div className="auth-divider"><span>or use your email</span></div>
       <form className="auth-form" onSubmit={submit}>
         {tab === 'create' && (
           <div className="auth-name-row">
@@ -108,6 +115,14 @@ export const Onboarding: React.FC = () => {
   const ready = signedIn && hasMinimalProfile(profile);
   const findJob = async () => {
     await chrome.storage.local.set({ onboardingComplete: true }).catch(() => {});
+    // Signed in with a profile: open a matched job's real application page with the
+    // panel already open, so the tour starts there. Otherwise fall back to the job list.
+    if (ready) {
+      try {
+        const r = await chrome.runtime.sendMessage({ type: 'GET_FIRST_JOB' });
+        if (r?.opened) { window.close(); return; }
+      } catch { /* fall back to the list */ }
+    }
     window.location.href = JOBS_URL;
   };
 
@@ -121,9 +136,9 @@ export const Onboarding: React.FC = () => {
         {ready ? (
           <>
             <h1>Welcome{profile?.firstName ? `, ${profile.firstName}` : ''}. You are all set.</h1>
-            <p className="lead">Your profile is ready. Next, open any job and click Apply. ProfilleAI shows you around right in its panel: how to analyze the job, fill the application, and tailor your resume.</p>
+            <p className="lead">Your profile is ready. Apply to your first job with the ProfilleAI extension to get the best plan. We will open a job that fits you, and the extension shows you around right in its panel: how to analyze the job, fill the application, and tailor your resume.</p>
             <div className="ready-note">Profile ready</div>
-            <div className="choices"><button className="btn btn-primary btn-lg" onClick={findJob}>Find a job</button></div>
+            <div className="choices"><button className="btn btn-primary btn-lg" onClick={findJob}>Apply to your first job</button></div>
           </>
         ) : signedIn ? (
           <>
@@ -138,16 +153,21 @@ export const Onboarding: React.FC = () => {
           <>
             <h1>Sign in</h1>
             <p className="lead">Your profile syncs to the extension as soon as you are in.</p>
-            <InlineAuthForm onAuthSuccess={loadAuth} />
+            <InlineAuthForm onAuthSuccess={loadAuth} onNotRegistered={() => window.open(PROFILE_URL, '_blank')} />
             <button className="btn btn-ghost skip-link" onClick={() => setForm(false)}>Back</button>
           </>
         ) : (
           <>
             <h1>Welcome to ProfilleAI. Let's set up your profile first.</h1>
             <p className="lead">ProfilleAI fills your applications, scores your fit and tailors your resume from your profile, so start there. It takes about two minutes, and everything you add syncs to this extension.</p>
+            <div className="auth-social">
+              <GoogleSignInButton onAuthSync={loadAuth} onNotRegistered={() => window.open(PROFILE_URL, '_blank')} />
+              <LinkedInSignInButton onAuthSync={loadAuth} onNotRegistered={() => window.open(PROFILE_URL, '_blank')} />
+            </div>
+            <div className="auth-divider"><span>or</span></div>
             <div className="choices">
               <button className="btn btn-primary btn-lg" onClick={() => window.open(PROFILE_URL, '_blank')}>Create my free profile</button>
-              <button className="btn btn-outline btn-lg" onClick={() => setForm(true)}>I already have an account</button>
+              <button className="btn btn-outline btn-lg" onClick={() => setForm(true)}>Sign in with email</button>
             </div>
             <button className="btn btn-ghost skip-link" onClick={findJob}>Skip for now, find a job</button>
           </>

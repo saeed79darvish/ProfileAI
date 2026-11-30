@@ -142,3 +142,56 @@ export function parseLocation(location: string | null | undefined): ParsedLocati
 const FACT_SHAPED = /authori[sz]ed|work authori[sz]ation|eligible to work|right to work|legally|sponsor|\bvisa\b|immigration|relocat|commut|on-?site|in[- ]office|days a week|\bhybrid\b|\bremote\b|work from home|start date|earliest start|available to start|when can you start|notice period|salary|compensation|pay (range|expectation)|how did you (hear|find|learn)|where did you (hear|find|learn)|referral source/i;
 export const isFactShapedQuestion = (q: string): boolean => FACT_SHAPED.test(q);
 
+
+/** Lowercase, accents and extra spaces removed, for comparing place names. */
+export const foldText = (t: string) => (t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+/**
+ * The suggestion that names the profile's place: it starts with the city, and names the
+ * state when the profile has one ("San Francisco, California, United States" for
+ * "San Francisco, CA"). "San Francisco Bay Area" or a San Francisco in another country
+ * does not count. Returns -1 when no suggestion is that place.
+ */
+export function pickLocationOption(options: string[], loc: { city: string; state: string; stateCode: string; country: string }): number {
+  const city = foldText(loc.city);
+  if (!city) return -1;
+  let best = -1;
+  let bestScore = 0;
+  options.forEach((raw, i) => {
+    const t = foldText(raw);
+    if (!(t === city || t.startsWith(city + ',') || t.startsWith(city + ' ,'))) return;
+    const rest = t.slice(city.length);
+    let score = 1;
+    if (loc.state) {
+      const hasState = rest.includes(foldText(loc.state)) || (!!loc.stateCode && new RegExp(`(^|[ ,])${loc.stateCode.toLowerCase()}([ ,]|$)`).test(rest));
+      if (!hasState) return;
+      score += 2;
+    }
+    if (loc.country) {
+      const us = /united states/i.test(loc.country);
+      if (us ? /united states|\busa?\b/.test(rest) : rest.includes(foldText(loc.country))) score += 1;
+    }
+    if (score > bestScore) { bestScore = score; best = i; }
+  });
+  return best;
+}
+
+
+/** chrome.storage.local key: the person agreed to have acknowledgement statements accepted for them. */
+export const ACK_PREF_KEY = 'profileai_accept_acknowledgements';
+
+const ACK_WORDS = /\b(acknowledge[sd]?|accept|agree|consent|certify|confirm|understand|attest)\b/i;
+/** Opt-ins that look like an acknowledgement but sign the person up for something. Never accepted for them. */
+const NOT_ACK = /newsletter|marketing|subscribe|text messages?|\bsms\b|promotional|talent (community|network|pool)|future (roles|opportunities|openings|positions)|job alerts?|keep me (informed|updated)|contact me about/i;
+
+/**
+ * A single required tick box or one-option radio whose only choice accepts a statement
+ * ("I Acknowledge/Accept this Statement" under "Arbitration Acknowledgment"). Two-choice
+ * questions are not statements: they are answered like any other question.
+ */
+export function isAckStatement(question: string, option: string): boolean {
+  const both = `${question || ''} ${option || ''}`;
+  if (!option || option.length > 200) return false;
+  if (NOT_ACK.test(both)) return false;
+  return ACK_WORDS.test(option) || (ACK_WORDS.test(question || '') && /^(yes|i do|ok(ay)?)\b/i.test(option.trim()));
+}

@@ -10,18 +10,19 @@ import { SavedAnswersSection } from './components/SavedAnswersSection';
 import { AnswersModal } from './components/AnswersModal';
 import { JobTrackerLink } from './components/JobTrackerLink';
 import { Footer } from './components/Footer';
+import { sendToAllFrames } from './frames';
 import { AutofillSettings, getAutofillMode } from './components/AutofillSettings';
 import { PromoCodeRedeem } from './components/PromoCodeRedeem';
 import { Notification, NotificationProps } from './components/Notification';
 import { CoverLetterModal } from './components/CoverLetterModal';
-import { SmartAnswersModal, type SmartAnswersRestore, type ReusedQuestion } from './components/SmartAnswersModal';
+import { SmartAnswersModal, type SmartAnswersRestore, type ReusedQuestion, type AskFact, type AskAck } from './components/SmartAnswersModal';
 import { reusedToast, buildSavedRows } from '../answerMemory';
 import { learnedList } from './memoryApi';
-import { AddExperienceModal } from './components/AddExperienceModal';
 import { MatchAnalysisModal } from './components/MatchAnalysisModal';
 import { PendingApplicationCard } from './components/PendingApplicationCard';
 import { TailorFlow, type TailorRestore, type TailorStatus } from './components/TailorFlow';
 import { AlreadyTailoredModal } from './components/AlreadyTailoredModal';
+import { AutofillIntroModal, AUTOFILL_INTRO_KEY } from './components/AutofillIntroModal';
 import { computeProfileProgress, buildProfileSummary, type ProfileSummary } from './profileProgress';
 import type { FullProfile, JobInfo, AuthState, KeywordAnalysis } from '../types';
 import { BrandIcon, BrandLogo } from '../components/BrandLogo';
@@ -56,6 +57,8 @@ export const SidePanel: React.FC = () => {
   const [answersCount, setAnswersCount] = useState(0);
   const [showAnswersModal, setShowAnswersModal] = useState(false);
   const [reusedQuestions, setReusedQuestions] = useState<ReusedQuestion[]>([]);
+  const [askFacts, setAskFacts] = useState<AskFact[]>([]);
+  const [askAcks, setAskAcks] = useState<AskAck[]>([]);
   const [notification, setNotification] = useState<NotificationProps | null>(null);
   /**
    * Why the last Analyze click came back empty, shown against the button that
@@ -106,8 +109,8 @@ export const SidePanel: React.FC = () => {
   const [coverLetterInjected, setCoverLetterInjected] = useState<{ text: string; ts: number } | null>(null);
   const [smartAnswersRestore, setSmartAnswersRestore] = useState<SmartAnswersRestore | null>(null);
   const [showSmartAnswers, setShowSmartAnswers] = useState(false);
-  const [showAddExperience, setShowAddExperience] = useState(false);
   const [choicesOnly, setChoicesOnly] = useState(false);
+  const [showAutofillIntro, setShowAutofillIntro] = useState(false);
   const [isDetectingQuestions, setIsDetectingQuestions] = useState(false);
   const [detectedCount, setDetectedCount] = useState(0);
   const [showMatchAnalysis, setShowMatchAnalysis] = useState(false);
@@ -378,25 +381,42 @@ export const SidePanel: React.FC = () => {
     setProfile(null);
   }, []);
 
-  const handleAutofill = useCallback(async () => {
+  const runAutofill = useCallback(async () => {
+    setAskFacts([]);
+    setAskAcks([]);
     try {
       const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       if (tab?.id) {
         const autofillMode = await getAutofillMode();
-        await chrome.tabs.sendMessage(tab.id, {
+        await sendToAllFrames(tab.id, {
           type: 'TRIGGER_AUTOFILL',
           data: profile,
           autofillMode,
-          // NEW: conservative mode — fills only reliable text basics. Skips selects, custom dropdowns,
-          // checkboxes, radios — which are unreliable on React-rendered ATSes.
+          // No rule defaults: nothing is guessed (no automatic Yes on a consent, no demographic default).
           basicsOnly: true,
+          // On top of the basics, fill every question the saved facts and earlier answers cover.
+          remembered: true,
         });
-        showNotification('Filled the basics, review the rest before submitting', 'success');
+        showNotification('Filled what we know. Answer the rest once and we fill it for you next time.', 'success');
       }
     } catch (error) {
       showNotification('Please refresh the page and try again', 'warning');
     }
   }, [profile]);
+
+  // The first click explains that Autofill fills more with every application; after that it just runs.
+  const handleAutofill = useCallback(async () => {
+    let seen = true;
+    try { seen = !!(await chrome.storage.local.get(AUTOFILL_INTRO_KEY))[AUTOFILL_INTRO_KEY]; } catch (_) {}
+    if (seen) return runAutofill();
+    setShowAutofillIntro(true);
+  }, [runAutofill]);
+
+  const startFirstAutofill = useCallback(() => {
+    setShowAutofillIntro(false);
+    chrome.storage.local.set({ [AUTOFILL_INTRO_KEY]: true }).catch(() => {});
+    void runAutofill();
+  }, [runAutofill]);
 
   // Quick Fill leaves required dropdowns it has no saved fact for. Show them,
   // with their real options, in the Answer Questions screen (choices only, so
@@ -406,8 +426,14 @@ export const SidePanel: React.FC = () => {
       if (message?.type !== 'QUICKFILL_NEEDS_CHOICES') return;
       const n = Number(message.data?.count) || 0;
       const reusedList: ReusedQuestion[] = Array.isArray(message.data?.reused) ? message.data.reused : [];
-      if (n <= 0 && reusedList.length === 0) return;
+      const factList: AskFact[] = Array.isArray(message.data?.facts) ? message.data.facts : [];
+      const ackList: AskAck[] = Array.isArray(message.data?.acks) ? message.data.acks : [];
+      if (n <= 0 && reusedList.length === 0 && factList.length === 0 && ackList.length === 0) return;
+      // A second report (the dropdowns already filled) must not drop what the first one asked.
+      if (factList.length > 0) setAskFacts(factList);
+      if (ackList.length > 0) setAskAcks(ackList);
       if (reusedList.length > 0) showNotification(reusedToast(reusedList.length), 'info');
+      else if (n <= 0) showNotification('Tell us once and we fill it for you next time', 'info');
       else showNotification(`${n} dropdown${n === 1 ? '' : 's'} need${n === 1 ? 's' : ''} your choice`, 'info');
       // Quick Fill can report twice (a second pass finds the dropdowns already filled and
       // reports none), so what was already reported is kept, not replaced.
@@ -955,7 +981,6 @@ export const SidePanel: React.FC = () => {
               onQuickFillBasics={handleAutofill}
               onTailor={handleTailor}
               onCoverLetter={handleCoverLetter}
-              onAddExperience={() => setShowAddExperience(true)}
               hasJob={!!currentJob}
               tailorStatus={tailorStatus}
               isDetecting={isDetectingQuestions}
@@ -1005,6 +1030,8 @@ export const SidePanel: React.FC = () => {
         onOpStart={() => beginOp('tailor')}
         onOpEnd={() => endOp('tailor')}
       />
+
+      <AutofillIntroModal open={showAutofillIntro} onStart={startFirstAutofill} onCancel={() => setShowAutofillIntro(false)} />
 
       <AlreadyTailoredModal
         open={!!alreadyTailored}
@@ -1062,11 +1089,12 @@ export const SidePanel: React.FC = () => {
         restore={smartAnswersRestore}
         choicesOnly={choicesOnly}
         reused={reusedQuestions}
+        askFacts={choicesOnly ? askFacts : []}
+        acks={choicesOnly ? askAcks : []}
         onOpStart={() => beginOp('smartAnswers')}
         onOpEnd={() => endOp('smartAnswers')}
       />
 
-      <AddExperienceModal open={showAddExperience} onClose={() => setShowAddExperience(false)} />
 
       <MatchAnalysisModal
         open={showMatchAnalysis}

@@ -148,6 +148,7 @@ export type MessageType =
   | 'LOGIN'
   | 'LOGOUT'
   | 'GET_PROFILE'
+  | 'GET_FIRST_JOB'
   | 'GET_SAVED_ANSWERS'
   | 'SAVE_ANSWER'
   | 'DELETE_ANSWER'
@@ -212,7 +213,7 @@ export interface DetectedQuestion {
   /** The question/label text shown next to the field. */
   question: string;
   /** Field type: a text field, or a dropdown / radio group the answer memory covers. */
-  fieldType: 'textarea' | 'longtext' | 'contenteditable' | 'select' | 'radio' | 'combobox';
+  fieldType: 'textarea' | 'longtext' | 'contenteditable' | 'select' | 'radio' | 'combobox' | 'text';
   /** Choice questions: the visible option texts (not known for react-select until opened). */
   options?: string[];
   /** The form does not require this field. */

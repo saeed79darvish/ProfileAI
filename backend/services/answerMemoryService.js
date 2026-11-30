@@ -2,7 +2,7 @@
  * answerMemoryService: the pure rules behind "answer memory".
  *
  *  - answerQuestions: application questions answered from what the person told
- *    us. Fact questions never reach the model; sensitive ones are never answered.
+ *    us. Fact questions never reach the model; sensitive ones are answered only from what the person saved.
  *  - cleanBullets / matchRole / mergeBullets: dictated work experience turned
  *    into résumé bullets, matched to a role, and appended without duplicates.
  *
@@ -64,7 +64,7 @@ async function answerQuestions({ questions, questionMeta, memory, runModel, runL
   const learned = (memory && Array.isArray(memory.learnedAnswers)) ? memory.learnedAnswers : [];
   const learnedUsed = [];
 
-  // Learned answers: only for short fields, never for sensitive questions.
+  // Learned answers: only for short fields; sensitive questions match by topic only.
   // Returns true when it settled the question.
   const tryLearned = async (question, m, options, fieldType) => {
     if (!learned.length || !RESOLVABLE_FIELDS.has(fieldType)) return false;
@@ -83,6 +83,8 @@ async function answerQuestions({ questions, questionMeta, memory, runModel, runL
     const hit = detectFact(question);
 
     if (hit && hit.sensitive) {
+      // Only what the person told us themselves, matched by topic. Never a guess.
+      if (await tryLearned(question, m, options, fieldType)) continue;
       details[question] = { answer: '', source: 'needs_you' };
       continue;
     }

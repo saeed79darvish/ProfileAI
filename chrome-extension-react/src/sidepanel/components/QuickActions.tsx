@@ -5,7 +5,6 @@ interface QuickActionsProps {
   onQuickFillBasics: () => void;
   onTailor: () => void;
   onCoverLetter: () => void;
-  onAddExperience: () => void;
   hasJob: boolean;
   tailorStatus?: 'idle' | 'running' | 'ready';
   isDetecting?: boolean;
@@ -17,7 +16,6 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
   onQuickFillBasics,
   onTailor,
   onCoverLetter,
-  onAddExperience,
   tailorStatus = 'idle',
   isDetecting,
   detectedCount,
@@ -71,14 +69,14 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
         <button
           className="action-btn secondary"
           onClick={onQuickFillBasics}
-          title="Fill only reliable basics (name, email, phone, location, links). Skips selects and custom dropdowns."
+          title="Fills everything we know: your details, and every question you have answered before. Answer a new question once and we fill it next time."
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
             <path d="M11 4H4V20H20V13" strokeLinecap="round" strokeLinejoin="round" />
             <path d="M9 15L20 4" strokeLinecap="round" strokeLinejoin="round" />
             <path d="M15 4H20V9" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
-          <span>Quick Fill Basics</span>
+          <span>Autofill</span>
         </button>
 
         <button
@@ -124,18 +122,6 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
             <line x1="16" y1="17" x2="8" y2="17" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
           <span>Cover Letter</span>
-        </button>
-
-        <button
-          className="action-btn tertiary"
-          onClick={onAddExperience}
-          title="Say what you did at work and add it to your resume"
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <rect x="9" y="3" width="6" height="11" rx="3" strokeLinecap="round" strokeLinejoin="round" />
-            <path d="M5 11a7 7 0 0 0 14 0M12 18v3" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-          <span>Add Experience</span>
         </button>
       </div>
     </div>

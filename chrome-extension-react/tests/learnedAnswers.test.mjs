@@ -25,11 +25,10 @@ test('decideLearn cleans the question, drops placeholder options and caps their 
   assert.equal(many.payload.options.length, 40);
 });
 
-test('decideLearn never learns sensitive questions', () => {
-  for (const q of ['What is your gender?', 'Are you Hispanic or Latino?', 'Veteran status', 'Do you have a disability?', 'What is your age?', 'Religion', 'Sexual orientation', 'Have you been convicted of a crime?', 'What are your pronouns?', 'Race / ethnicity']) {
+test('decideLearn keeps demographic answers so they are asked once', () => {
+  for (const q of ['What is your gender?', 'Are you Hispanic or Latino?', 'Veteran status', 'Do you have a disability?', 'Sexual orientation', 'Race / ethnicity']) {
     const d = M.decideLearn({ ...base, question: q });
-    assert.equal(d.learn, false, q);
-    assert.equal(d.reason, 'sensitive', q);
+    assert.equal(d.learn, true, q);
   }
 });
 

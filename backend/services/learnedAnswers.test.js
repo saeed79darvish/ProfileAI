@@ -75,16 +75,26 @@ test('polarity guard: a learned visa sponsorship answer never answers a work aut
   assert.notEqual(r2.details['Is employment here possible without sponsorship?'].source, 'learned');
 });
 
-test('sensitive questions are not stored and never answered from learned', async () => {
-  const res = upsertLearned([], { question: 'What is your gender?', answer: 'Male' });
-  assert.equal(res.skipped, 'sensitive');
-  assert.equal(res.item, undefined);
-  const forged = [{ id: 'x', question: 'What is your gender?', key: normalizeKey('What is your gender?'), answer: 'Male', kind: 'text', uses: 0 }];
-  const r = await answerQuestions({
-    questions: ['What is your gender?'], questionMeta: [{ fieldType: 'select', options: ['Male', 'Female'] }],
-    memory: { learnedAnswers: forged }, runModel: noModel,
+test('sensitive questions are remembered by topic and answered only from the same topic', async () => {
+  const saved = upsertLearned([], { question: 'I identify my gender as:', answer: 'Man' });
+  assert.equal(saved.item.topic, 'gender');
+  const mem = { learnedAnswers: saved.items };
+  const same = await answerQuestions({
+    questions: ['What is your gender?'], questionMeta: [{ fieldType: 'select', options: ['Woman', 'Man', 'Non-binary'] }],
+    memory: mem, runModel: noModel,
   });
-  assert.equal(r.details['What is your gender?'].source, 'needs_you');
+  assert.equal(same.details['What is your gender?'].source, 'learned');
+  assert.equal(same.details['What is your gender?'].answer, 'Man');
+  // A different sensitive topic is never answered from it, and the model is never asked.
+  const other = await answerQuestions({
+    questions: ['I identify as transgender:'], questionMeta: [{ fieldType: 'select', options: ['Yes', 'No'] }],
+    memory: mem, runModel: noModel, runLearnedMatch: async () => ({ match: 0, same_concept: true, same_polarity: true }),
+  });
+  assert.equal(other.details['I identify as transgender:'].source, 'needs_you');
+  // Changing the answer replaces the old one instead of adding a second.
+  const changed = upsertLearned(saved.items, { question: 'Gender', answer: 'Woman' });
+  assert.equal(changed.items.length, 1);
+  assert.equal(changed.items[0].answer, 'Woman');
 });
 
 test('an answer over 500 characters is rejected with a 400', () => {
@@ -93,8 +103,6 @@ test('an answer over 500 characters is rejected with a 400', () => {
 });
 
 test('learned answers are mapped to the exact option text, or needs_you with a suggestion', async () => {
-  const learned = learnedFrom(['Preferred pronouns for email signature?', 'x']);
-  assert.equal(learned.length, 0); // sensitive, skipped
   const l = learnedFrom(['Are you open to relocation?', 'Yes'], ['Which programming language do you prefer?', 'Python']);
   const mem = { learnedAnswers: l };
   const r = await answerQuestions({
@@ -225,7 +233,8 @@ test('the service writes catalog facts alongside learned answers and clears with
   const saved = await svc.upsertLearned('u1', { question: 'Are you open to relocation?', answer: 'Yes' });
   assert.equal(rows.get('u1').answerFacts.openToRelocation.value, 'yes');
   assert.equal((await svc.listLearned('u1')).length, 1);
-  assert.deepEqual(await svc.upsertLearned('u1', { question: 'Race', answer: 'x' }), { skipped: 'sensitive' });
+  assert.equal((await svc.upsertLearned('u1', { question: 'Race', answer: 'x' })).item.topic, 'ethnicity');
+  await svc.removeLearned('u1', (await svc.listLearned('u1')).find((i) => i.topic === 'ethnicity').id);
   await svc.bumpLearned('u1', [saved.item.id]);
   assert.equal(rows.get('u1').learnedAnswers[0].uses, 1);
   assert.equal(await svc.removeLearned('u1', saved.item.id), true);

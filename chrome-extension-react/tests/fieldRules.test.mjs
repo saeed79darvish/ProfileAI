@@ -89,3 +89,40 @@ test('fact questions are recognised so rules never answer them', () => {
     assert.equal(R.isFactShapedQuestion(q), false, q);
   }
 });
+
+// The suggestions Ashby's Location box showed for "San Francisco" on a live form (2026-11-22).
+const SF_OPTIONS = [
+  'San Francisco, California, United States',
+  'San Francisco Bay Area, California, United States',
+  'San Francisco de Macorís, Duarte, Dominican Republic',
+  'San Francisco, Córdoba, Argentina',
+  'Coacalco, Mexico, Mexico',
+];
+
+test('location typeahead picks the suggestion that is the profile city and state', () => {
+  assert.equal(R.pickLocationOption(SF_OPTIONS, R.parseLocation('San Francisco, CA')), 0);
+  assert.equal(R.pickLocationOption([...SF_OPTIONS].reverse(), R.parseLocation('San Francisco, CA 94107')), 4);
+  assert.equal(R.pickLocationOption(['San Francisco, CA, US'], R.parseLocation('San Francisco, California')), 0);
+});
+
+test('location typeahead picks nothing when no suggestion is that place', () => {
+  // Another state's San Francisco, a "Bay Area" or another country is not the person's city.
+  assert.equal(R.pickLocationOption(SF_OPTIONS.slice(1), R.parseLocation('San Francisco, CA')), -1);
+  assert.equal(R.pickLocationOption(['Austin, Texas, United States'], R.parseLocation('San Francisco, CA')), -1);
+  assert.equal(R.pickLocationOption(SF_OPTIONS, R.parseLocation('Remote')), -1);
+});
+
+test('a city with no state on the profile takes the first exact city match', () => {
+  assert.equal(R.pickLocationOption(['San Francisco, Córdoba, Argentina'], R.parseLocation('San Francisco')), 0);
+});
+
+test('acknowledgement statements are recognised, sign-ups are not', () => {
+  assert.equal(R.isAckStatement('Arbitration Acknowledgment:', 'I Acknowledge/Accept this Statement'), true);
+  assert.equal(R.isAckStatement('GDPR Acknowledgement', 'I Acknowledge/Accept this Statement'), true);
+  assert.equal(R.isAckStatement('', 'I agree to the privacy policy'), true);
+  assert.equal(R.isAckStatement('I certify that the information above is true', 'Yes'), true);
+  assert.equal(R.isAckStatement('', 'I agree to receive text messages from Illumio'), false);
+  assert.equal(R.isAckStatement('', 'Yes, subscribe me to the newsletter'), false);
+  assert.equal(R.isAckStatement('Join our talent community', 'I agree'), false);
+  assert.equal(R.isAckStatement('Are you authorized to work?', 'Yes'), false);
+});
