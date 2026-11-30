@@ -5,7 +5,7 @@ const { mapFormFields } = require('./mapFields');
 const { uploadScreenshot } = require('../screenshotUpload');
 
 const {
-  launchBrowser, hasVisibleCaptcha, readPostSubmit, outcomeUnknownError, formRefusedError, markSubmitClicked,
+  launchBrowser, hasVisibleCaptcha, readPostSubmit, outcomeUnknownError, formRefusedError, markSubmitClicked, hasCaptchaChallenge, humanCheckError,
 } = require('./browser');
 
 function parseUrl(url) {
@@ -391,7 +391,8 @@ async function submit(ctx) {
     }));
 
     if (!success) {
-      const err = after.errors.length ? formRefusedError('Lever', after.errors) : outcomeUnknownError('Lever', url);
+      const err = (await hasCaptchaChallenge(page)) ? humanCheckError('Lever')
+        : after.errors.length ? formRefusedError('Lever', after.errors) : outcomeUnknownError('Lever', url);
       err.screenshots = screenshots.filter((s) => s.url);
       throw err;
     }

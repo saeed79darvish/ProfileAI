@@ -87,6 +87,29 @@ async function hasVisibleCaptcha(page) {
 }
 
 /**
+ * After the submit click: is a picture/puzzle challenge on screen (the
+ * reCAPTCHA "bframe" or hCaptcha challenge frame)? The submission waits
+ * behind it, so nothing was sent. ApplyPilot never solves these.
+ */
+async function hasCaptchaChallenge(page) {
+  return page.evaluate(() => Array.from(document.querySelectorAll('iframe')).some((f) => {
+    const src = f.src || '';
+    if (!/recaptcha\/.*bframe|hcaptcha.*challenge|challenges\.cloudflare/i.test(src)) return false;
+    const r = f.getBoundingClientRect();
+    const st = getComputedStyle(f);
+    return r.width > 100 && r.height > 100 && st.visibility !== 'hidden' && st.opacity !== '0';
+  })).catch(() => false);
+}
+
+function humanCheckError(provider) {
+  const err = new Error(`${provider} asked to prove a human is applying (a picture test) after submit. ApplyPilot doesn't solve these, so nothing was sent.`);
+  err.humanCheck = true;
+  err.needsHuman = true;
+  err.formRefused = true; // nothing reached the company
+  return err;
+}
+
+/**
  * What the page shows after the submit click: its visible text (never
  * scripts or hidden markup, which can contain "thank you" on any form) and
  * any visible field errors, which mean the form refused the submission.
@@ -129,5 +152,5 @@ function markSubmitClicked(ctx) {
 
 module.exports = {
   getPuppeteer, launchBrowser, hasVisibleCaptcha, closeAllBrowsers,
-  readPostSubmit, outcomeUnknownError, formRefusedError, markSubmitClicked,
+  readPostSubmit, outcomeUnknownError, formRefusedError, markSubmitClicked, hasCaptchaChallenge, humanCheckError,
 };

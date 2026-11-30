@@ -22,7 +22,7 @@ const { uploadScreenshot } = require('../screenshotUpload');
 // ──────────────────────────────────────────────────────────────────────────────
 
 const {
-  launchBrowser, hasVisibleCaptcha, readPostSubmit, outcomeUnknownError, formRefusedError, markSubmitClicked,
+  launchBrowser, hasVisibleCaptcha, readPostSubmit, outcomeUnknownError, formRefusedError, markSubmitClicked, hasCaptchaChallenge, humanCheckError,
 } = require('./browser');
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -514,7 +514,8 @@ async function submit(ctx) {
     }));
 
     if (!confirmed) {
-      const err = after.errors.length ? formRefusedError('Ashby', after.errors) : outcomeUnknownError('Ashby', page.url());
+      const err = (await hasCaptchaChallenge(page)) ? humanCheckError('Ashby')
+        : after.errors.length ? formRefusedError('Ashby', after.errors) : outcomeUnknownError('Ashby', page.url());
       throw err;
     }
 

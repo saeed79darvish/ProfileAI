@@ -23,3 +23,14 @@ test('keeps the readable mappings when one is broken', () => {
 test('returns no mappings for garbage', () => {
   assert.strictEqual(parseMappings('sorry, I cannot').mappings.length, 0);
 });
+
+const { fillIdentityFields } = require('./mapFields');
+test('a "Full name" field gets the full name, not the last name', () => {
+  const ctx = { user: { firstName: 'Saeed', lastName: 'Darvish' }, profile: {} };
+  const r = fillIdentityFields([{ name: 'name', label: 'Full name✱', type: 'text' }], ctx);
+  assert.strictEqual(r.mapped.name, 'Saeed Darvish');
+  const r2 = fillIdentityFields([{ name: 'q1', label: 'Full Name', type: 'text' }], ctx);
+  assert.strictEqual(r2.mapped.q1, 'Saeed Darvish');
+  const r3 = fillIdentityFields([{ name: 'last_name', label: 'Last name', type: 'text' }], ctx);
+  assert.strictEqual(r3.mapped.last_name, 'Darvish');
+});

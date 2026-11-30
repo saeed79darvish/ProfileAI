@@ -165,9 +165,12 @@ function fillIdentityFields(fields, ctx) {
   for (const f of fields) {
     // Prefer matching by `name`, then `label`, then `id`.
     const candidates = [f.name, f.label, f.id].map(normalize).filter(Boolean);
+    // Exact matches win over partial ones: "Full name" normalises to
+    // "fullname", which contains "lname" and was filled with the last name.
     const matcher = IDENTITY_MATCHERS.find((m) =>
-      m.keys.some((k) => candidates.some((c) => keyMatches(c, normalize(k))))
-    );
+      m.keys.some((k) => candidates.includes(normalize(k))))
+      || IDENTITY_MATCHERS.find((m) =>
+        m.keys.some((k) => candidates.some((c) => keyMatches(c, normalize(k)))));
     if (matcher) {
       const v = matcher.get(ctx);
       if (process.env.APPLYPILOT_DEBUG) {
