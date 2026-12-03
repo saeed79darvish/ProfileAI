@@ -270,7 +270,9 @@ async function runScout() {
     const user = await User.findByPk(cfg.userId, { attributes: ['id', 'email', 'role'] }).catch(() => null);
     if (!userCanAccessApplyPilot(user)) continue;
     try {
-      await scoutForUser(cfg);
+      // Work for this user, not background: tag it so the background AI cap
+      // (services/aiMeter.js) does not apply and the spend shows under them.
+      await require('./aiMeter').runWithContext({ userId: cfg.userId, feature: 'applypilot_scout' }, () => scoutForUser(cfg));
     } catch (err) {
       console.error(`[applypilot scout] user=${cfg.userId}`, err.message);
       // Surface the crash on the dashboard too so it isn't invisible.

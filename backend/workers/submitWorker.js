@@ -568,7 +568,9 @@ async function runJob(job) {
 
 async function handleJob(job) {
   if (stopping) return; // shutting down: leave it approved for the next sweep
-  const p = runJob(job);
+  // A send is a user's application, not background work: tag its AI calls so
+  // the background AI cap (services/aiMeter.js) never blocks one.
+  const p = require('../services/aiMeter').runWithContext({ feature: 'applypilot_send' }, () => runJob(job));
   activeSend = p;
   try {
     await p;

@@ -42,6 +42,7 @@ function record({ provider, model: modelName, operation = 'chat', usage = {}, mi
   try {
     const ctx = context || getContext();
     const { cost, priced } = priceCall({ provider, model: modelName, usage, minutes, characters });
+    if (isBackground(ctx) && budget.day === utcDay()) budget.localSpent += Number(cost) || 0;
     return model().create({
       userId: ctx.userId || null,
       provider,
@@ -65,10 +66,67 @@ function record({ provider, model: modelName, operation = 'chat', usage = {}, mi
   }
 }
 
+/* ── Daily cap on background AI ──────────────────────────────────────────────
+ * A call with no user, feature or route behind it is background work (sweeps,
+ * backfills, ingestion). Nobody is waiting on it and nobody notices it, which
+ * is how a requirements sweep spent ~$80 a day from 2026-11-30 to 2026-12-03,
+ * hit the Claude spend limit and took every user feature down with it. Once
+ * today's (UTC) background spend reaches BACKGROUND_AI_DAILY_CAP_USD (default
+ * $5), background calls fail fast until midnight UTC; the callers already
+ * treat a failed call as "try later". Calls made for a user are never capped.
+ * Spend is read from AIApiCalls (shared by the API and the cron worker) at
+ * most once a minute, plus what this process spent since. 0 turns it off. */
+const BUDGET_REFRESH_MS = 60 * 1000;
+const budget = { day: '', dbSpent: 0, localSpent: 0, checkedAt: 0, warnedDay: '' };
+
+const backgroundCap = () => {
+  const cap = parseFloat(process.env.BACKGROUND_AI_DAILY_CAP_USD);
+  return Number.isFinite(cap) ? cap : 5;
+};
+const isBackground = (ctx) => !ctx.userId && !ctx.feature && !ctx.route;
+const utcDay = (now = new Date()) => now.toISOString().slice(0, 10);
+
+async function backgroundSpentToday(now = Date.now()) {
+  const day = utcDay(new Date(now));
+  if (day !== budget.day) Object.assign(budget, { day, dbSpent: 0, localSpent: 0, checkedAt: 0 });
+  if (now - budget.checkedAt >= BUDGET_REFRESH_MS) {
+    try {
+      const { sequelize } = model();
+      const [row] = await sequelize.query(
+        `SELECT COALESCE(SUM("costUsd"), 0)::float AS spent FROM "AIApiCalls"
+          WHERE "userId" IS NULL AND feature IS NULL AND route IS NULL AND "createdAt" >= $1::date`,
+        { bind: [day], type: sequelize.constructor.QueryTypes.SELECT }
+      );
+      Object.assign(budget, { dbSpent: Number(row?.spent) || 0, localSpent: 0, checkedAt: now });
+    } catch (err) {
+      // Can't read the tally: keep the last one rather than block or unblock blindly.
+      budget.checkedAt = now;
+      console.warn('[aiMeter] could not read background spend:', err.message);
+    }
+  }
+  return budget.dbSpent + budget.localSpent;
+}
+
+/** Throws when this is background work and today's background budget is spent. */
+async function checkBackgroundBudget(ctx) {
+  const cap = backgroundCap();
+  if (cap <= 0 || !isBackground(ctx)) return;
+  const spent = await backgroundSpentToday();
+  if (spent < cap) return;
+  if (budget.warnedDay !== budget.day) {
+    budget.warnedDay = budget.day;
+    console.warn(`[aiMeter] background AI paused until midnight UTC: $${spent.toFixed(2)} spent today, cap $${cap}`);
+  }
+  const err = new Error(`Background AI budget for today is used up ($${spent.toFixed(2)} of $${cap})`);
+  err.code = 'BACKGROUND_AI_BUDGET';
+  throw err;
+}
+
 /** Wrap a promise-returning provider call: time it, then record success or failure. */
 async function measured(run, onSuccess, onFailure) {
   const started = Date.now();
   const ctx = getContext(); // captured now; the callback may resolve in another tick
+  await checkBackgroundBudget(ctx);
   try {
     const result = await run();
     try { onSuccess(result, Date.now() - started, ctx); } catch (e) { console.warn('[aiMeter]', e.message); }
@@ -155,4 +213,7 @@ function meterOpenAI(client) {
   return client;
 }
 
-module.exports = { setContext, getContext, runWithContext, record, meterAnthropic, meterOpenAI };
+module.exports = {
+  setContext, getContext, runWithContext, record, meterAnthropic, meterOpenAI,
+  checkBackgroundBudget, _budget: budget,
+};
